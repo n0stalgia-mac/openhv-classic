@@ -785,6 +785,290 @@ static void test_frame_budget(void)
     hv_frame_set_diag(0);
 }
 
+/* The budget loop stops while the squad is still leaving the base.
+   The slow second is later, when the nine boxes overlap on the road. */
+static void test_march_bunch(void)
+{
+    HVWorld w;
+    uint8_t *full, *inc;
+    int rx[32], ry[32], rw[32], rh[32];
+    int i, n, frames = 0, moving = 0;
+    int view_sum = 0, view_max = 0;
+    long view_px;
+    size_t bytes = (size_t)HV_SCREEN_W * (size_t)HV_SCREEN_H_FULL;
+
+    hv_ui_init(640, 460);
+    hv_frame_reset();
+    full = (uint8_t *)malloc(bytes);
+    inc = (uint8_t *)malloc(bytes);
+    expect(full && inc, "march framebuffers");
+    if (!full || !inc) {
+        free(full);
+        free(inc);
+        return;
+    }
+    memset(full, 0xA5, bytes);
+    memset(inc, 0xA5, bytes);
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_ALL);
+    hv_world_key(&w, HV_KEY_GO);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect_match(full, inc, "march opening");
+    for (i = 0; i < 90; i++) hv_world_tick(&w);
+    for (i = 0; i < 40; i++) {
+        int va, k;
+        hv_world_tick(&w);
+        hv_world_tick(&w);
+        n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+        hv_render(&w, full, HV_SCREEN_W, 12);
+        snprintf(g_detail, sizeof g_detail, "bunch frame %d tick %d", i, w.tick);
+        expect(n > 0 && n <= 32, g_detail);
+        expect_match(full, inc, g_detail);
+        va = band_area(rx, ry, rw, rh, n, hv_ui.view_x, hv_ui.view_y,
+                       hv_ui.view_w, hv_ui.view_h);
+        view_sum += va;
+        if (va > view_max) view_max = va;
+        frames++;
+        for (k = 0; k < w.actor_count; k++) {
+            if (w.actors[k].owner == HV_OWNER_YI && w.actors[k].kind == HV_KIND_UNIT &&
+                w.actors[k].type != HV_TYPE_HAULER && w.actors[k].order == HV_ORDER_MOVE)
+                moving++;
+        }
+    }
+    view_px = (long)hv_ui.view_w * (long)hv_ui.view_h;
+    snprintf(g_detail, sizeof g_detail,
+             "bunch mean view %d max %d moving-samples %d of %ld",
+             frames ? view_sum / frames : -1, view_max, moving, view_px);
+    printf("budget %s\n", g_detail);
+    expect(frames == 40, "forty bunch frames");
+    expect(moving > 0, "squad still moving in the bunch window");
+    expect(view_sum / frames < 20000, g_detail);
+    expect(view_max < 40000, g_detail);
+    free(full);
+    free(inc);
+    hv_frame_reset();
+}
+
+static int count_type(const HVWorld *w, int type)
+{
+    int i, n = 0;
+    for (i = 0; i < w->actor_count; i++) {
+        if (w->actors[i].kind == HV_KIND_UNIT && w->actors[i].type == type &&
+            w->actors[i].owner == HV_OWNER_YI)
+            n++;
+    }
+    return n;
+}
+
+static int in_view_px(const HVWorld *w, const HVActor *a)
+{
+    int sx = hv_ui.view_x + (int)(a->px >> 16) - w->cam_x;
+    int sy = hv_ui.view_y + (int)(a->py >> 16) - w->cam_y;
+    return sx >= hv_ui.view_x && sy >= hv_ui.view_y &&
+           sx < hv_ui.view_x + hv_ui.view_w && sy < hv_ui.view_y + hv_ui.view_h;
+}
+
+/* I and V must queue on the closed tabs and the new units must come
+   out of the starting factory inside the opening view. */
+static void test_queue_visible(void)
+{
+    HVWorld w;
+    uint8_t *full, *inc;
+    int x, y, rw, rh, i, n, tick;
+    int rifles, mbts, sx, sy;
+    int rx[32], ry[32], rww[32], rhh[32];
+    const HVActor *spawned;
+    size_t bytes = (size_t)HV_SCREEN_W * (size_t)HV_SCREEN_H_FULL;
+
+    hv_ui_init(640, 460);
+    hv_frame_reset();
+    hv_world_init(&w);
+    expect(w.tab == HV_TAB_BLDG, "production keys leave the building tab selected");
+    rifles = count_type(&w, HV_TYPE_RIFLE);
+    mbts = count_type(&w, HV_TYPE_MBT);
+
+    full = (uint8_t *)malloc(bytes);
+    inc = (uint8_t *)malloc(bytes);
+    expect(full && inc, "queue framebuffers");
+    if (!full || !inc) {
+        free(full);
+        free(inc);
+        return;
+    }
+    memset(full, 0, bytes);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    hv_ui_tab_rect(HV_TAB_INF, &x, &y, &rw, &rh);
+    expect(full[(y + 3) * HV_SCREEN_W + (x + rw - 12)] != 106,
+           "infantry tab starts without a badge");
+    hv_ui_tab_rect(HV_TAB_VEH, &x, &y, &rw, &rh);
+    expect(full[(y + 3) * HV_SCREEN_W + (x + rw - 12)] != 106,
+           "vehicle tab starts without a badge");
+
+    hv_world_key(&w, HV_KEY_QUEUE_INF);
+    hv_world_key(&w, HV_KEY_QUEUE_VEH);
+    expect(w.tab == HV_TAB_BLDG, "I and V keep the building list up");
+    expect(w.queue[HV_TAB_INF].n == 1 && w.queue[HV_TAB_INF].type[0] == HV_TYPE_RIFLE,
+           "I queues a rifle while the building tab is open");
+    expect(w.queue[HV_TAB_VEH].n == 1 && w.queue[HV_TAB_VEH].type[0] == HV_TYPE_MBT,
+           "V queues an MBT while the building tab is open");
+
+    hv_frame_reset();
+    memset(full, 0, bytes);
+    memset(inc, 0, bytes);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rww, rhh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0, "queuing dirties the frame");
+    expect_match(full, inc, "queue badges match a full paint");
+    hv_ui_tab_rect(HV_TAB_INF, &x, &y, &rw, &rh);
+    expect(full[(y + 3) * HV_SCREEN_W + (x + rw - 12)] == 106,
+           "infantry tab shows a queue count");
+    {
+        int digit = 0, dy, dx;
+        for (dy = 0; dy < 9 && !digit; dy++) {
+            for (dx = 0; dx < 8; dx++) {
+                if (full[(y + 3 + dy) * HV_SCREEN_W + (x + rw - 12 + dx)] == 255)
+                    digit = 1;
+            }
+        }
+        expect(digit, "infantry badge draws a digit");
+    }
+    hv_ui_tab_rect(HV_TAB_VEH, &x, &y, &rw, &rh);
+    expect(full[(y + 3) * HV_SCREEN_W + (x + rw - 12)] == 106,
+           "vehicle tab shows a queue count");
+
+    for (tick = 0; tick < 45; tick++) {
+        hv_world_tick(&w);
+        n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rww, rhh, 32);
+        hv_render(&w, full, HV_SCREEN_W, 12);
+        snprintf(g_detail, sizeof g_detail, "queue frame %d rects %d", tick, n);
+        expect(n > 0 && n <= 32, g_detail);
+        snprintf(g_detail, sizeof g_detail, "queue frame %d", tick);
+        expect_match(full, inc, g_detail);
+        if (tick == 9) {
+            hv_ui_tab_rect(HV_TAB_INF, &x, &y, &rw, &rh);
+            expect(full[(y + 3) * HV_SCREEN_W + (x + rw - 12)] == 106,
+                   "infantry badge stays up while the rifle builds");
+            expect(full[(y + rh - 3) * HV_SCREEN_W + (x + 2)] == 60,
+                   "infantry tab shows build progress");
+            hv_ui_tab_rect(HV_TAB_VEH, &x, &y, &rw, &rh);
+            expect(full[(y + rh - 3) * HV_SCREEN_W + (x + 2)] == 60,
+                   "vehicle tab shows build progress beside the building list");
+        }
+    }
+    expect(count_type(&w, HV_TYPE_RIFLE) == rifles + 1, "rifle leaves the factory");
+    spawned = 0;
+    for (i = 0; i < w.actor_count; i++) {
+        if (w.actors[i].type == HV_TYPE_RIFLE && w.actors[i].owner == HV_OWNER_YI)
+            spawned = &w.actors[i];
+    }
+    expect(spawned != 0 && in_view_px(&w, spawned), "new rifle is inside the opening view");
+    if (spawned) {
+        const HVActor *fac = 0;
+        int ramp_n = 0;
+        int fx, fy;
+        sx = hv_ui.view_x + (int)(spawned->px >> 16) - w.cam_x;
+        sy = hv_ui.view_y + (int)(spawned->py >> 16) - w.cam_y;
+        snprintf(g_detail, sizeof g_detail, "rifle screen %d,%d tile %d,%d",
+                 sx, sy, spawned->tile_x, spawned->tile_y);
+        expect(sx > hv_ui.view_x + 8 && sy > hv_ui.view_y + 8, g_detail);
+        for (i = 0; i < w.actor_count; i++) {
+            if (w.actors[i].type == HV_TYPE_FACTORY && w.actors[i].owner == HV_OWNER_YI)
+                fac = &w.actors[i];
+        }
+        expect(fac != 0, "factory still stands");
+        if (fac) {
+            int foot_bottom = hv_ui.view_y + (int)(fac->py >> 16) +
+                              ((int)fac->foot_h * HV_TILE) / 2 - w.cam_y;
+            expect(spawned->tile_y >= fac->tile_y + fac->foot_h,
+                   "rifle spawns south of the factory");
+            snprintf(g_detail, sizeof g_detail,
+                     "rifle centre %d factory foot bottom %d", sy, foot_bottom);
+            expect(sy + 4 >= foot_bottom, g_detail);
+        }
+        for (fy = sy - 10; fy < sy + 10; fy++) {
+            if (fy < 0 || fy >= HV_SCREEN_H_FULL) continue;
+            for (fx = sx - 10; fx < sx + 10; fx++) {
+                unsigned p;
+                if (fx < 0 || fx >= HV_SCREEN_W) continue;
+                p = full[fy * HV_SCREEN_W + fx];
+                if (p >= 80 && p <= 95) ramp_n++;
+            }
+        }
+        snprintf(g_detail, sizeof g_detail, "rifle faction pixels %d", ramp_n);
+        expect(ramp_n >= 12, g_detail);
+    }
+
+    for (; tick < 340; tick++) hv_world_tick(&w);
+    expect(count_type(&w, HV_TYPE_MBT) == mbts + 1, "MBT leaves the factory");
+    spawned = 0;
+    for (i = w.actor_count - 1; i >= 0; i--) {
+        if (w.actors[i].type == HV_TYPE_MBT && w.actors[i].owner == HV_OWNER_YI) {
+            spawned = &w.actors[i];
+            break;
+        }
+    }
+    expect(spawned != 0 && in_view_px(&w, spawned), "new MBT is inside the opening view");
+    hv_frame_reset();
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rww, rhh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0, "MBT spawn frame draws");
+    expect_match(full, inc, "MBT spawn matches a full paint");
+
+    free(full);
+    free(inc);
+    hv_frame_reset();
+}
+
+/* Run-length copies must match a masked full paint when the destination
+   is odd and when the view edge cuts through a solid run. */
+static void test_clipped_blit(void)
+{
+    HVWorld w;
+    uint8_t *full, *inc;
+    int rx[32], ry[32], rw[32], rh[32];
+    int i, n;
+    size_t bytes = (size_t)HV_SCREEN_W * (size_t)HV_SCREEN_H_FULL;
+
+    hv_ui_init(640, 460);
+    hv_frame_reset();
+    full = (uint8_t *)malloc(bytes);
+    inc = (uint8_t *)malloc(bytes);
+    expect(full && inc, "clip framebuffers");
+    if (!full || !inc) {
+        free(full);
+        free(inc);
+        return;
+    }
+    memset(full, 0xA5, bytes);
+    memset(inc, 0xA5, bytes);
+    hv_world_init(&w);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0, "clip opening frame draws");
+    expect_match(full, inc, "clip opening frame");
+
+    for (i = 0; i < w.actor_count; i++) {
+        w.actors[i].px += 1 << 16;
+        w.actors[i].py += 1 << 16;
+    }
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0 && n <= 32, "odd step stays in the rect cap");
+    expect_match(full, inc, "odd one-pixel step");
+
+    w.actors[0].px = (w.cam_x + 3) << 16;
+    w.actors[0].py = (w.cam_y + 2) << 16;
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0 && n <= 32, "edge cut stays in the rect cap");
+    expect_match(full, inc, "sprite cut by the view edge");
+
+    free(full);
+    free(inc);
+    hv_frame_reset();
+}
+
 int main(void)
 {
     hv_ui_init(640, 800);
@@ -800,6 +1084,9 @@ int main(void)
     test_keys();
     test_iron();
     test_frame_budget();
+    test_march_bunch();
+    test_queue_visible();
+    test_clipped_blit();
     if (g_fail) {
         fprintf(stderr, "%d failed, %d passed\n", g_fail, g_pass);
         return 1;

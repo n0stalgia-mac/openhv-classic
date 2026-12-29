@@ -502,6 +502,16 @@ int hv_world_can_place(const HVWorld *w, int type, int tx, int ty)
 static int find_exit(const HVWorld *w, int tx, int ty, int fw, int fh, int *ox, int *oy)
 {
     int r, dx, dy;
+    /* South of the footprint first. The ring below starts at the
+       north-west corner, and a rifle spawned there is covered by the
+       factory sprite (the building's base is further down the screen). */
+    for (dx = 0; dx < fw; dx++) {
+        if (hv_map_passable(&w->map, tx + dx, ty + fh)) {
+            *ox = tx + dx;
+            *oy = ty + fh;
+            return 1;
+        }
+    }
     for (r = 0; r <= 4; r++) {
         for (dy = -1; dy <= fh; dy++) {
             for (dx = -1; dx <= fw; dx++) {

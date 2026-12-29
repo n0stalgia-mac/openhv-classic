@@ -5,10 +5,44 @@
 #include "hv_render.h"
 #include "hv_map.h"
 #include "hv_world.h"
+#include "hv_prof.h"
 #include "generated_assets.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef HV_PROF
+int hv_prof_blits;
+int hv_prof_actor_draws;
+int hv_prof_bar_passes;
+int hv_prof_span_px;
+int hv_prof_restore_px;
+#endif
+
+/* noinline keeps the 68030's 256-byte instruction cache on the copy.
+   GCC must not rewrite the byte loops as memcpy: that is a call per run. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define HV_NOINLINE __attribute__((noinline))
+#define HV_BYTELOOP __attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+#else
+#define HV_NOINLINE __attribute__((noinline))
+#define HV_BYTELOOP __attribute__((noinline))
+#endif
+
+/* y and pitch both fit in 16 bits (rowBytes is masked to 14). A 32-bit
+   multiply is a libgcc call on this compiler and evicts the blitter. */
+static int mul_pitch(int y, int pitch)
+{
+#if defined(__m68k__)
+    unsigned r;
+    if (y <= 0 || pitch <= 0) return 0;
+    __asm__("mulu.w %2, %0" : "=d"(r) : "0"((unsigned)y), "d"((unsigned)pitch));
+    return (int)r;
+#else
+    if (y <= 0 || pitch <= 0) return 0;
+    return y * pitch;
+#endif
+}
 
 /* ASCII 32..90, 5x7. Bit 4 of each row is the leftmost pixel. */
 static const uint8_t k_font[59][7] = {
@@ -114,10 +148,13 @@ const uint8_t *hv_palette_rgb(void)
     return hv_pal_rgb;
 }
 
+HV_BYTELOOP
 static void fill_rect(uint8_t *pix, int pitch, int x, int y, int w, int h, int c,
                       int x0, int y0, int x1, int y1)
 {
     int yy;
+    uint8_t *row;
+    uint8_t b;
     if (w <= 0 || h <= 0) return;
     if (x < x0) {
         w -= x0 - x;
@@ -130,14 +167,13 @@ static void fill_rect(uint8_t *pix, int pitch, int x, int y, int w, int h, int c
     if (x + w > x1) w = x1 - x;
     if (y + h > y1) h = y1 - y;
     if (w <= 0 || h <= 0) return;
-    /* One multiply, then a row step. yy * pitch in this loop is a
-       libgcc call on the 68020. */
-    {
-        uint8_t *row = pix + y * pitch + x;
-        for (yy = 0; yy < h; yy++) {
-            memset(row, c, (size_t)w);
-            row += pitch;
-        }
+    row = pix + mul_pitch(y, pitch) + x;
+    b = (uint8_t)c;
+    for (yy = 0; yy < h; yy++) {
+        int n = w;
+        uint8_t *d = row;
+        while (n--) *d++ = b;
+        row += pitch;
     }
 }
 
@@ -151,82 +187,301 @@ static void frame_rect(uint8_t *pix, int pitch, int x, int y, int w, int h, int 
     fill_rect(pix, pitch, x + w - 1, y, 1, h, c, x0, y0, x1, y1);
 }
 
-/* Remap tables turn the faction ramp into one indexed load per pixel.
-   The 68k build inlines nothing across a call, and a call per pixel
-   is most of a sprite. */
-static uint8_t g_remap[2][256];
-static int g_remap_ready;
+/* Faction ramps indexed by palette index minus 48. Sixteen bytes stay
+   in the 68030 data cache; a 256-byte table would evict the sprite. */
+static uint8_t g_ramp_yi[16];
+static uint8_t g_ramp_sc[16];
+static int g_ramp_ready;
 
-static void ensure_remap(void)
+static void prep_ramp(void)
 {
     int i;
-    if (g_remap_ready) return;
-    for (i = 0; i < 256; i++) {
-        g_remap[0][i] = (uint8_t)hv_remap_index(HV_OWNER_YI, i);
-        g_remap[1][i] = (uint8_t)hv_remap_index(HV_OWNER_SC, i);
+    if (g_ramp_ready) return;
+    for (i = 0; i < 16; i++) {
+        g_ramp_yi[i] = k_yi_ramp[15 - i];
+        g_ramp_sc[i] = k_sc_ramp[15 - i];
     }
-    g_remap_ready = 1;
+    g_ramp_ready = 1;
 }
 
-static void copy_opaque(uint8_t *dst, const uint8_t *src, int n)
+/* One solid run of opaque pixels. Faction colours are baked into a
+   side copy of the sheet, so a run is a plain copy: no per-pixel
+   test and no 16-byte ramp lookup on the IIx. */
+typedef struct HVRun {
+    uint8_t x, n;
+} HVRun;
+
+typedef struct HVRow {
+    uint16_t off;
+    uint8_t nruns;
+} HVRow;
+
+typedef struct HVSpanSet {
+    const HVAnim *anim;
+    const HVRow *rows;
+    uint16_t ramp_bits;
+    uint8_t *alt[2];
+    /* Body+turret already composited, 8 facings. Shared run table:
+       recolouring never turns an opaque pixel clear. */
+    uint8_t *stack[2];
+    const HVRow *stack_rows;
+} HVSpanSet;
+
+static HVRun g_runs[4096];
+static int g_run_n;
+static HVRow g_rows[3072];
+static int g_row_n;
+static HVSpanSet g_spans[24];
+static int g_span_n;
+
+static int pix_ramp(unsigned c)
 {
-    /* Word and long moves only when both addresses are aligned.
-       A 68020 tolerates a misaligned move, but it costs extra cycles. */
-    if ((((uintptr_t)dst | (uintptr_t)src) & 1) == 0) {
-        while (n >= 4 && (((uintptr_t)dst | (uintptr_t)src) & 2) == 0) {
-            memcpy(dst, src, 4);
-            dst += 4;
-            src += 4;
-            n -= 4;
-        }
-        while (n >= 2) {
-            memcpy(dst, src, 2);
-            dst += 2;
-            src += 2;
-            n -= 2;
+    return c >= 48u && c <= 63u;
+}
+
+HV_NOINLINE
+static const HVSpanSet *spans_for(const HVAnim *anim)
+{
+    int i, f, y, rows;
+    int run_save, row_save;
+    HVRow *base;
+    for (i = 0; i < g_span_n; i++) {
+        if (g_spans[i].anim == anim) return &g_spans[i];
+    }
+    if (!anim || anim->w < 1 || anim->h < 1 || anim->frames < 1) return 0;
+    if (anim->w > 255 || anim->frames > 16) return 0;
+    rows = anim->frames * anim->h;
+    if (g_span_n >= 24 || g_row_n + rows > 3072) return 0;
+    run_save = g_run_n;
+    row_save = g_row_n;
+    base = g_rows + g_row_n;
+    g_spans[g_span_n].anim = anim;
+    g_spans[g_span_n].rows = base;
+    g_spans[g_span_n].ramp_bits = 0;
+    g_spans[g_span_n].alt[0] = 0;
+    g_spans[g_span_n].alt[1] = 0;
+    g_spans[g_span_n].stack[0] = 0;
+    g_spans[g_span_n].stack[1] = 0;
+    g_spans[g_span_n].stack_rows = 0;
+    for (f = 0; f < anim->frames; f++) {
+        const uint8_t *src = anim->pix + f * anim->w * anim->h;
+        for (y = 0; y < anim->h; y++) {
+            const uint8_t *row = src + y * anim->w;
+            int x = 0;
+            int count = 0;
+            HVRow *dst = &base[f * anim->h + y];
+            dst->off = (uint16_t)g_run_n;
+            while (x < anim->w) {
+                int start, n;
+                while (x < anim->w && row[x] == 0) x++;
+                if (x >= anim->w) break;
+                if (g_run_n >= (int)(sizeof g_runs / sizeof g_runs[0])) {
+                    g_run_n = run_save;
+                    g_row_n = row_save;
+                    return 0;
+                }
+                start = x;
+                n = 0;
+                while (x < anim->w && row[x] && n < 255) {
+                    if (pix_ramp(row[x]))
+                        g_spans[g_span_n].ramp_bits =
+                            (uint16_t)(g_spans[g_span_n].ramp_bits | (uint16_t)(1u << f));
+                    x++;
+                    n++;
+                }
+                g_runs[g_run_n].x = (uint8_t)start;
+                g_runs[g_run_n].n = (uint8_t)n;
+                g_run_n++;
+                count++;
+            }
+            dst->nruns = (uint8_t)count;
         }
     }
+    g_row_n += rows;
+    return &g_spans[g_span_n++];
+}
+
+/* No run table (sheet wider than the cache). Still skips clear pixels. */
+static void blit_span(uint8_t *dst, const uint8_t *src, int n, const uint8_t *ramp)
+{
     while (n > 0) {
-        *dst++ = *src++;
+        uint8_t c = *src++;
+        if (c) {
+            if (ramp) {
+                unsigned slot = (unsigned)c - 48u;
+                if (slot < 16u) c = ramp[slot];
+            }
+            *dst = c;
+        }
+        dst++;
         n--;
     }
 }
 
-static void blit_span(uint8_t *dst, const uint8_t *src, int n, int owner)
+/* Faction sheet, same geometry as the source so the run table still
+   applies. Built once; the marching squad then copies longs. */
+static uint8_t *ensure_alt(HVSpanSet *sp, int owner)
 {
-    const uint8_t *table = 0;
-    int x = 0;
-    ensure_remap();
-    if (owner == HV_OWNER_YI) table = g_remap[0];
-    else if (owner == HV_OWNER_SC) table = g_remap[1];
-    if (!table) {
-        while (x < n) {
-            int start;
-            if (src[x] == 0) {
-                x++;
-                continue;
-            }
+    int idx, n, i;
+    const uint8_t *ramp;
+    const HVAnim *a;
+    uint8_t *dst;
+    if (owner == HV_OWNER_YI) idx = 0;
+    else if (owner == HV_OWNER_SC) idx = 1;
+    else return 0;
+    if (sp->alt[idx]) return sp->alt[idx];
+    a = sp->anim;
+    n = (int)a->w * (int)a->h * (int)a->frames;
+    if (n <= 0) return 0;
+    dst = (uint8_t *)malloc((size_t)n);
+    if (!dst) return 0;
+    prep_ramp();
+    ramp = idx ? g_ramp_sc : g_ramp_yi;
+    for (i = 0; i < n; i++) {
+        unsigned c = a->pix[i];
+        if (c >= 48u && c <= 63u) c = ramp[c - 48u];
+        dst[i] = (uint8_t)c;
+    }
+    sp->alt[idx] = dst;
+    return dst;
+}
+
+/* One opaque run table for a composed sheet. Rolls the cursors back
+   if the static run store is full, so a miss just uses two blits. */
+static int append_opaque_runs(const uint8_t *pix, int fw, int fh, HVRow *rows)
+{
+    int y;
+    for (y = 0; y < fh; y++) {
+        const uint8_t *row = pix + y * fw;
+        int x = 0;
+        int count = 0;
+        rows[y].off = (uint16_t)g_run_n;
+        while (x < fw) {
+            int start, n;
+            while (x < fw && row[x] == 0) x++;
+            if (x >= fw) break;
+            if (g_run_n >= (int)(sizeof g_runs / sizeof g_runs[0])) return 0;
             start = x;
-            while (x < n && src[x] != 0) x++;
-            copy_opaque(dst + start, src + start, x - start);
+            n = 0;
+            while (x < fw && row[x] && n < 255) {
+                x++;
+                n++;
+            }
+            g_runs[g_run_n].x = (uint8_t)start;
+            g_runs[g_run_n].n = (uint8_t)n;
+            g_run_n++;
+            count++;
         }
-        return;
+        rows[y].nruns = (uint8_t)count;
     }
-    while (x + 4 <= n) {
-        uint8_t c0 = src[x];
-        uint8_t c1 = src[x + 1];
-        uint8_t c2 = src[x + 2];
-        uint8_t c3 = src[x + 3];
-        if (c0) dst[x] = table[c0];
-        if (c1) dst[x + 1] = table[c1];
-        if (c2) dst[x + 2] = table[c2];
-        if (c3) dst[x + 3] = table[c3];
-        x += 4;
+    return 1;
+}
+
+/* Vehicles ship as body frames 0..7 plus turret frames 8..15. Drawing
+   both is two passes over blit(). The squad walks with one sheet. */
+static uint8_t *ensure_stack(HVSpanSet *sp, int owner)
+{
+    int idx, fw, fh, f, pixels, i;
+    uint8_t *src, *dst;
+    const HVAnim *a;
+    if (owner == HV_OWNER_YI) idx = 0;
+    else if (owner == HV_OWNER_SC) idx = 1;
+    else return 0;
+    a = sp->anim;
+    if (!a || a->frames < 16 || a->w < 1 || a->h < 1) return 0;
+    if (sp->stack[idx]) return sp->stack[idx];
+    src = ensure_alt(sp, owner);
+    if (!src) return 0;
+    fw = a->w;
+    fh = a->h;
+    pixels = fw * fh;
+    dst = (uint8_t *)malloc((size_t)pixels * 8u);
+    if (!dst) return 0;
+    for (f = 0; f < 8; f++) {
+        const uint8_t *body = src + f * pixels;
+        const uint8_t *tur = src + (f + 8) * pixels;
+        uint8_t *out = dst + f * pixels;
+        for (i = 0; i < pixels; i++)
+            out[i] = tur[i] ? tur[i] : body[i];
     }
-    while (x < n) {
-        uint8_t c = src[x];
-        if (c) dst[x] = table[c];
-        x++;
+    if (!sp->stack_rows) {
+        int need = 8 * fh;
+        int row_save = g_row_n;
+        int run_save = g_run_n;
+        HVRow *base;
+        if (g_row_n + need > (int)(sizeof g_rows / sizeof g_rows[0])) {
+            free(dst);
+            return 0;
+        }
+        base = g_rows + g_row_n;
+        for (f = 0; f < 8; f++) {
+            if (!append_opaque_runs(dst + f * pixels, fw, fh, base + f * fh)) {
+                g_row_n = row_save;
+                g_run_n = run_save;
+                free(dst);
+                return 0;
+            }
+        }
+        g_row_n += need;
+        sp->stack_rows = base;
+    }
+    sp->stack[idx] = dst;
+    return dst;
+}
+
+/* Inlined into blit_runs. A call per run would evict the 256-byte
+   instruction cache, so this stays a byte dbra and not a second
+   function. Faction pixels are already remapped, so there is no
+   table lookup. */
+#if defined(__m68k__)
+__attribute__((always_inline)) static inline void copy_span(uint8_t *d, const uint8_t *s, int n)
+{
+    __asm__ volatile(
+        "subq.w #1,%2\n\t"
+        "1: move.b (%1)+,(%0)+\n\t"
+        "dbra %2,1b\n\t"
+        : "+a"(d), "+a"(s), "+d"(n)
+        :
+        : "cc", "memory");
+}
+#else
+__attribute__((always_inline)) static inline void copy_span(uint8_t *d, const uint8_t *s, int n)
+{
+    do {
+        *d++ = *s++;
+    } while (--n);
+}
+#endif
+
+/* Rows is the frame's first row. left/right are exclusive sprite columns. */
+HV_BYTELOOP
+static void blit_runs(uint8_t *dst, const uint8_t *src, const HVRow *rows,
+                      int fw, int fh, int y, int dy, int y1, int pitch,
+                      int left, int right)
+{
+    for (; y < fh; y++) {
+        int i, nrun;
+        const HVRun *run;
+        if (dy + y >= y1) break;
+        nrun = rows->nruns;
+        run = g_runs + rows->off;
+        for (i = 0; i < nrun; i++) {
+            int a = run[i].x;
+            int n = run[i].n;
+            if (a < left) {
+                n -= left - a;
+                a = left;
+            }
+            if (a + n > right) n = right - a;
+            if (n <= 0) continue;
+#ifdef HV_PROF
+            hv_prof_span_px += n;
+#endif
+            copy_span(dst + a, src + a, n);
+        }
+        dst += pitch;
+        src += fw;
+        rows++;
     }
 }
 
@@ -234,34 +489,96 @@ static void blit(uint8_t *pix, int pitch, const HVAnim *anim, int frame,
                  int dx, int dy, int owner, int x0, int y0, int x1, int y1)
 {
     const uint8_t *src;
-    int fw, fh, y;
+    const uint8_t *ramp = 0;
+    HVSpanSet *spans;
+    const HVRow *row = 0;
+    int fw, fh, y, left, right, sheet;
     if (!anim || anim->w <= 0 || anim->h <= 0 || anim->frames <= 0) return;
+#ifdef HV_PROF
+    hv_prof_blits++;
+#endif
     fw = anim->w;
     fh = anim->h;
     if (frame < 0) frame = 0;
-    if (frame >= anim->frames) frame %= anim->frames;
-    src = anim->pix + (frame * fw * fh);
+    while (frame >= anim->frames) frame -= anim->frames;
+    spans = (HVSpanSet *)spans_for(anim);
+    if (spans) row = spans->rows + frame * fh;
+    sheet = mul_pitch(mul_pitch(frame, fw), fh);
+    src = anim->pix + sheet;
+    if (spans && spans->ramp_bits &&
+        (owner == HV_OWNER_YI || owner == HV_OWNER_SC)) {
+        uint8_t *alt = ensure_alt(spans, owner);
+        if (alt) {
+            src = alt + sheet;
+            row = spans->rows + frame * fh;
+        } else {
+            /* No baked sheet: per-pixel remap, and the merged runs
+               would copy raw ramp indices. */
+            prep_ramp();
+            ramp = owner == HV_OWNER_YI ? g_ramp_yi : g_ramp_sc;
+            row = 0;
+        }
+    }
     y = 0;
     if (dy < y0) y = y0 - dy;
     if (y < 0) y = 0;
     if (y >= fh || dy + y >= y1) return;
+    left = x0 - dx;
+    right = x1 - dx;
+    if (left < 0) left = 0;
+    if (right > fw) right = fw;
+    if (left >= right) return;
+    if (row) {
+        blit_runs(pix + mul_pitch(dy + y, pitch) + dx, src + mul_pitch(y, fw), row + y,
+                  fw, fh, y, dy, y1, pitch, left, right);
+        return;
+    }
     {
-        uint8_t *dst_row = pix + (dy + y) * pitch + dx;
-        const uint8_t *src_row = src + y * fw;
+        uint8_t *dst_row = pix + mul_pitch(dy + y, pitch) + dx;
+        const uint8_t *src_row = src + mul_pitch(y, fw);
         for (; y < fh; y++) {
-            int sy = dy + y;
-            int x_start = 0;
-            int x_end = fw;
-            if (sy >= y1) break;
-            if (dx < x0) x_start = x0 - dx;
-            if (dx + fw > x1) x_end = x1 - dx;
-            if (x_start < x_end)
-                blit_span(dst_row + x_start, src_row + x_start,
-                          x_end - x_start, owner);
+            if (dy + y >= y1) break;
+            blit_span(dst_row + left, src_row + left, right - left, ramp);
             dst_row += pitch;
             src_row += fw;
         }
     }
+}
+
+/* One blit of a precomposed body+turret facing. 0 if the sheet is
+   unavailable, in which case the caller draws the two layers. */
+static int blit_unit(uint8_t *pix, int pitch, const HVAnim *anim, int facing,
+                     int dx, int dy, int owner, int x0, int y0, int x1, int y1)
+{
+    HVSpanSet *spans;
+    uint8_t *sheet;
+    const HVRow *row;
+    int fw, fh, frame, y, left, right;
+    if (!anim || anim->frames < 16) return 0;
+    spans = (HVSpanSet *)spans_for(anim);
+    if (!spans) return 0;
+    sheet = ensure_stack(spans, owner);
+    if (!sheet || !spans->stack_rows) return 0;
+    fw = anim->w;
+    fh = anim->h;
+    frame = facing & 7;
+#ifdef HV_PROF
+    hv_prof_blits++;
+#endif
+    y = 0;
+    if (dy < y0) y = y0 - dy;
+    if (y < 0) y = 0;
+    if (y >= fh || dy + y >= y1) return 1;
+    left = x0 - dx;
+    right = x1 - dx;
+    if (left < 0) left = 0;
+    if (right > fw) right = fw;
+    if (left >= right) return 1;
+    row = spans->stack_rows + frame * fh + y;
+    blit_runs(pix + mul_pitch(dy + y, pitch) + dx,
+              sheet + frame * fw * fh + y * fw,
+              row, fw, fh, y, dy, y1, pitch, left, right);
+    return 1;
 }
 
 static const HVAnim *terrain_anim(int kind)
@@ -364,19 +681,23 @@ static int draw_char(uint8_t *pix, int pitch, int x, int y, int ch, int col)
     if (ch >= 'a' && ch <= 'z') ch -= 32;
     if (ch < 32 || ch > 'Z') return x + 6;
     g = k_font[ch - 32];
-    for (row = 0; row < 7; row++) {
-        int yy = y + row;
-        uint8_t bits;
-        uint8_t *rowp;
-        if (yy < 0 || yy >= y1) continue;
-        bits = g[row];
-        rowp = pix + yy * pitch;
-        for (bit = 0; bit < 5; bit++) {
-            int xx;
-            if ((bits & (0x10 >> bit)) == 0) continue;
-            xx = x + bit;
-            if (xx < 0 || xx >= x1) continue;
-            rowp[xx] = (uint8_t)col;
+    {
+        uint8_t *rowp = 0;
+        for (row = 0; row < 7; row++) {
+            int yy = y + row;
+            uint8_t bits;
+            if (yy < 0) continue;
+            if (yy >= y1) break;
+            if (!rowp) rowp = pix + mul_pitch(yy, pitch);
+            bits = g[row];
+            for (bit = 0; bit < 5; bit++) {
+                int xx;
+                if ((bits & (0x10 >> bit)) == 0) continue;
+                xx = x + bit;
+                if (xx < 0 || xx >= x1) continue;
+                rowp[xx] = (uint8_t)col;
+            }
+            rowp += pitch;
         }
     }
     return x + 6;
@@ -462,7 +783,7 @@ static void paint_terrain(uint8_t *dst, int pitch, int ox, int oy,
 
 static int actor_key(const HVActor *a)
 {
-    int bottom = (int)(a->py >> 16) + ((int)a->foot_h * HV_TILE) / 2;
+    int bottom = (int)(a->py >> 16) + (((int)a->foot_h * HV_TILE) >> 1);
     return bottom * 2 + (a->kind == HV_KIND_UNIT ? 1 : 0);
 }
 
@@ -491,6 +812,9 @@ static void draw_one_actor(uint8_t *pix, int pitch, const HVWorld *w, const HVAc
     /* The clip is only a scissor. Positions stay in view space, or a
        dirty rectangle would slide every sprite to its own corner. */
     clip_bounds(&x0, &y0, &x1, &y1);
+#ifdef HV_PROF
+    hv_prof_actor_draws++;
+#endif
     cx = hv_ui.view_x + (int)(a->px >> 16) - w->cam_x;
     cy = hv_ui.view_y + (int)(a->py >> 16) - w->cam_y;
     frame = 0;
@@ -499,13 +823,61 @@ static void draw_one_actor(uint8_t *pix, int pitch, const HVWorld *w, const HVAc
         return;
     }
     if (a->kind == HV_KIND_UNIT) frame = a->facing & 7;
-    dx = cx - anim->w / 2;
-    dy = cy - anim->h / 2;
+    dx = cx - (anim->w >> 1);
+    dy = cy - (anim->h >> 1);
+    if (a->kind == HV_KIND_UNIT && anim->frames >= 16 &&
+        blit_unit(pix, pitch, anim, frame, dx, dy, a->owner, x0, y0, x1, y1))
+        return;
     blit(pix, pitch, anim, frame, dx, dy, a->owner, x0, y0, x1, y1);
     if (a->kind == HV_KIND_UNIT && anim->frames >= 16)
         blit(pix, pitch, anim, 8 + (a->facing & 7), dx, dy, a->owner, x0, y0, x1, y1);
 }
 
+/* One-pixel strokes. Kept as their own functions so the 256-byte
+   instruction cache holds the stroke while nine brackets are drawn.
+   fill_rect's clip prologue was most of that cost. */
+HV_BYTELOOP
+static void seg_h(uint8_t *pix, int pitch, int x, int y, int n, int c,
+                  int x0, int y0, int x1, int y1)
+{
+    uint8_t *d;
+    uint8_t b;
+    if (n <= 0 || y < y0 || y >= y1) return;
+    if (x < x0) {
+        n -= x0 - x;
+        x = x0;
+    }
+    if (n <= 0 || x >= x1) return;
+    if (x + n > x1) n = x1 - x;
+    d = pix + mul_pitch(y, pitch) + x;
+    b = (uint8_t)c;
+    do {
+        *d++ = b;
+    } while (--n);
+}
+
+HV_BYTELOOP
+static void seg_v(uint8_t *pix, int pitch, int x, int y, int n, int c,
+                  int x0, int y0, int x1, int y1)
+{
+    uint8_t *d;
+    uint8_t b;
+    if (n <= 0 || x < x0 || x >= x1) return;
+    if (y < y0) {
+        n -= y0 - y;
+        y = y0;
+    }
+    if (n <= 0 || y >= y1) return;
+    if (y + n > y1) n = y1 - y;
+    d = pix + mul_pitch(y, pitch) + x;
+    b = (uint8_t)c;
+    do {
+        *d = b;
+        d += pitch;
+    } while (--n);
+}
+
+HV_NOINLINE
 static void draw_bracket(uint8_t *pix, int pitch, int x, int y, int w, int h, int c)
 {
     int arm = 6;
@@ -513,14 +885,14 @@ static void draw_bracket(uint8_t *pix, int pitch, int x, int y, int w, int h, in
     clip_bounds(&x0, &y0, &x1, &y1);
     if (arm > w) arm = w;
     if (arm > h) arm = h;
-    fill_rect(pix, pitch, x, y, arm, 1, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x + w - arm, y, arm, 1, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x, y + h - 1, arm, 1, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x + w - arm, y + h - 1, arm, 1, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x, y, 1, arm, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x + w - 1, y, 1, arm, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x, y + h - arm, 1, arm, c, x0, y0, x1, y1);
-    fill_rect(pix, pitch, x + w - 1, y + h - arm, 1, arm, c, x0, y0, x1, y1);
+    seg_h(pix, pitch, x, y, arm, c, x0, y0, x1, y1);
+    seg_h(pix, pitch, x + w - arm, y, arm, c, x0, y0, x1, y1);
+    seg_h(pix, pitch, x, y + h - 1, arm, c, x0, y0, x1, y1);
+    seg_h(pix, pitch, x + w - arm, y + h - 1, arm, c, x0, y0, x1, y1);
+    seg_v(pix, pitch, x, y, arm, c, x0, y0, x1, y1);
+    seg_v(pix, pitch, x + w - 1, y, arm, c, x0, y0, x1, y1);
+    seg_v(pix, pitch, x, y + h - arm, arm, c, x0, y0, x1, y1);
+    seg_v(pix, pitch, x + w - 1, y + h - arm, arm, c, x0, y0, x1, y1);
 }
 
 static void draw_bars(uint8_t *pix, int pitch, const HVWorld *w)
@@ -530,14 +902,14 @@ static void draw_bars(uint8_t *pix, int pitch, const HVWorld *w)
     clip_bounds(&x0, &y0, &x1, &y1);
     for (i = 0; i < w->actor_count; i++) {
         const HVActor *a = &w->actors[i];
-        int cx, cy, bw, bh, bx, by, inner, fill, col, pct;
+        int cx, cy, bw, bh, bx, by, inner, fill, col;
         if (a->kind != HV_KIND_UNIT && !a->selected) continue;
         cx = hv_ui.view_x + (int)(a->px >> 16) - w->cam_x;
         cy = hv_ui.view_y + (int)(a->py >> 16) - w->cam_y;
         bw = a->kind == HV_KIND_BLDG ? (int)a->foot_w * HV_TILE : 24;
         bh = a->kind == HV_KIND_BLDG ? (int)a->foot_h * HV_TILE : 22;
-        bx = cx - bw / 2;
-        by = cy - bh / 2;
+        bx = cx - (bw >> 1);
+        by = cy - (bh >> 1);
         /* Bracket and HP bar extend past the body. Skipping on the body
            alone lets a later rectangle repaint the bar over a selection
            mark that an earlier rectangle already drew. */
@@ -546,17 +918,19 @@ static void draw_bars(uint8_t *pix, int pitch, const HVWorld *w)
         if (a->selected)
             draw_bracket(pix, pitch, bx - 2, by - 2, bw + 4, bh + 4, COL_YELLOW);
         if (a->hp_max <= 0) continue;
-        pct = a->hp * 100 / a->hp_max;
-        if (pct > 50) col = COL_GREEN;
-        else if (pct > 25) col = COL_YELLOW;
+        /* hp/max > 1/2 and > 1/4, without a 68k software divide. */
+        if (a->hp * 2 > a->hp_max) col = COL_GREEN;
+        else if (a->hp * 4 > a->hp_max) col = COL_YELLOW;
         else col = COL_RED;
         inner = 16;
-        fill = inner * a->hp / a->hp_max;
+        /* Undamaged units are the squad-walk case. Skip the libgcc divide. */
+        if (a->hp >= a->hp_max) fill = inner;
+        else fill = inner * a->hp / a->hp_max;
         if (fill < 0) fill = 0;
         if (fill > inner) fill = inner;
-        fill_rect(pix, pitch, cx - inner / 2 - 1, by - 6, inner + 2, 4, COL_BLACK,
+        fill_rect(pix, pitch, cx - (inner >> 1) - 1, by - 6, inner + 2, 4, COL_BLACK,
                   x0, y0, x1, y1);
-        fill_rect(pix, pitch, cx - inner / 2, by - 5, fill, 2, col, x0, y0, x1, y1);
+        fill_rect(pix, pitch, cx - (inner >> 1), by - 5, fill, 2, col, x0, y0, x1, y1);
     }
 }
 
@@ -699,14 +1073,35 @@ static int mini_ensure(const HVWorld *w)
     return 1;
 }
 
+/* (world_px * 3) / 20, exact on 0..1023. The minimap scale is 3 and
+   a tile is 20, so a dot update is a 16-bit mulu instead of __divsi3. */
+static int mini_axis(int world_px)
+{
+    unsigned p, r;
+    if (world_px <= 0) return 0;
+    p = (unsigned)world_px;
+    if (p > 1023u) return (int)((p * 3u) / 20u);
+#if defined(__m68k__)
+    __asm__("mulu.w %2, %0" : "=d"(r) : "0"(p), "d"(9831));
+#else
+    r = p * 9831u;
+#endif
+    return (int)(r >> 16);
+}
+
 static void dot_of(const HVWorld *w, const HVActor *a, HVDot *d)
 {
     int scale = hv_ui.mini_scale;
     (void)w;
     d->on = 1;
     if (a->kind == HV_KIND_UNIT) {
-        d->x = hv_ui.mini_x + ((int)(a->px >> 16) * scale) / HV_TILE;
-        d->y = hv_ui.mini_y + ((int)(a->py >> 16) * scale) / HV_TILE;
+        if (scale == 3) {
+            d->x = hv_ui.mini_x + mini_axis((int)(a->px >> 16));
+            d->y = hv_ui.mini_y + mini_axis((int)(a->py >> 16));
+        } else {
+            d->x = hv_ui.mini_x + ((int)(a->px >> 16) * scale) / HV_TILE;
+            d->y = hv_ui.mini_y + ((int)(a->py >> 16) * scale) / HV_TILE;
+        }
         d->w = 2;
         d->h = 2;
         return;
@@ -720,10 +1115,10 @@ static void dot_of(const HVWorld *w, const HVActor *a, HVDot *d)
 static void cam_rect(const HVWorld *w, int *x, int *y, int *rw, int *rh)
 {
     int scale = hv_ui.mini_scale;
-    int mx = hv_ui.mini_x + w->cam_x * scale / HV_TILE;
-    int my = hv_ui.mini_y + w->cam_y * scale / HV_TILE;
-    int mw = hv_ui.view_w * scale / HV_TILE;
-    int mh = hv_ui.view_h * scale / HV_TILE;
+    int mx = hv_ui.mini_x + (scale == 3 ? mini_axis(w->cam_x) : w->cam_x * scale / HV_TILE);
+    int my = hv_ui.mini_y + (scale == 3 ? mini_axis(w->cam_y) : w->cam_y * scale / HV_TILE);
+    int mw = scale == 3 ? mini_axis(hv_ui.view_w) : hv_ui.view_w * scale / HV_TILE;
+    int mh = scale == 3 ? mini_axis(hv_ui.view_h) : hv_ui.view_h * scale / HV_TILE;
     if (mw < 2) mw = 2;
     if (mh < 2) mh = 2;
     if (mx < hv_ui.mini_x) mx = hv_ui.mini_x;
@@ -770,17 +1165,36 @@ static void mini_restore(uint8_t *pix, int pitch, int x, int y, int w, int h)
                (size_t)(x1 - x0));
 }
 
+HV_BYTELOOP
+static void plot_solid(uint8_t *pix, int pitch, int x, int y, int w, int h, int c)
+{
+    int x1 = frame_w();
+    int y1 = frame_h();
+    uint8_t b, *row;
+    if (w <= 0 || h <= 0) return;
+    if (x < 0 || y < 0 || x + w > x1 || y + h > y1) {
+        fill_rect(pix, pitch, x, y, w, h, c, 0, 0, x1, y1);
+        return;
+    }
+    b = (uint8_t)c;
+    row = pix + mul_pitch(y, pitch) + x;
+    while (h--) {
+        int n = w;
+        uint8_t *p = row;
+        while (n--) *p++ = b;
+        row += pitch;
+    }
+}
+
 static void paint_dots(uint8_t *pix, int pitch, const HVWorld *w)
 {
-    int i;
-    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
-    int n = w->actor_count;
+    int i, n = w->actor_count;
     if (n > HV_MAX_ACTORS) n = HV_MAX_ACTORS;
     for (i = 0; i < n; i++) {
         HVDot d;
         int c = w->actors[i].owner == HV_OWNER_SC ? COL_RED : COL_YI;
         dot_of(w, &w->actors[i], &d);
-        fill_rect(pix, pitch, d.x, d.y, d.w, d.h, c, x0, y0, x1, y1);
+        plot_solid(pix, pitch, d.x, d.y, d.w, d.h, c);
     }
 }
 
@@ -814,16 +1228,53 @@ static void draw_minimap(uint8_t *pix, int pitch, const HVWorld *w)
     remember_mini(w);
 }
 
+/* 2px trough along the bottom of a tab, inset from the bevel. */
+static void tab_bar_rect(int x, int y, int w, int h, int *bx, int *by, int *bw)
+{
+    *bx = x + 2;
+    *by = y + h - 3;
+    *bw = w - 4;
+    if (*bw < 0) *bw = 0;
+}
+
+static void fill_tab_bar(uint8_t *pix, int pitch, int x, int y, int w,
+                         int progress, int total)
+{
+    int bar;
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    if (w <= 0 || total <= 0) return;
+    bar = w * progress / total;
+    if (bar < 0) bar = 0;
+    if (bar > w) bar = w;
+    fill_rect(pix, pitch, x, y, w, 2, COL_SHADOW, x0, y0, x1, y1);
+    if (bar > 0)
+        fill_rect(pix, pitch, x, y, bar, 2, COL_GREEN, x0, y0, x1, y1);
+}
+
 static void draw_tab(uint8_t *pix, int pitch, int x, int y, int w, int h,
-                     const char *label, int active)
+                     const char *label, int active, int count,
+                     int progress, int total)
 {
     int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    int bx, by, bw;
     fill_rect(pix, pitch, x, y, w, h, active ? COL_HILITE : COL_TAB, x0, y0, x1, y1);
     fill_rect(pix, pitch, x, y, w, 1, COL_WHITE, x0, y0, x1, y1);
     fill_rect(pix, pitch, x, y, 1, h, COL_WHITE, x0, y0, x1, y1);
     fill_rect(pix, pitch, x, y + h - 1, w, 1, COL_SHADOW, x0, y0, x1, y1);
     fill_rect(pix, pitch, x + w - 1, y, 1, h, COL_SHADOW, x0, y0, x1, y1);
     draw_text(pix, pitch, x + 4, y + (h - 7) / 2, label, COL_BLACK);
+    /* The list under the tabs follows the active tab only. A count and
+       a bar on the button itself stay visible while BLDG is showing. */
+    if (count > 0) {
+        int n = count;
+        if (n > 9) n = 9;
+        fill_rect(pix, pitch, x + w - 12, y + 3, 8, 9, COL_YELLOW, x0, y0, x1, y1);
+        draw_char(pix, pitch, x + w - 10, y + 4, '0' + n, COL_BLACK);
+    }
+    if (count > 0 && total > 0) {
+        tab_bar_rect(x, y, w, h, &bx, &by, &bw);
+        fill_tab_bar(pix, pitch, bx, by, bw, progress, total);
+    }
 }
 
 static const HVActor *first_selected(const HVWorld *w)
@@ -908,6 +1359,25 @@ static int paint_queue_bar(uint8_t *pix, int pitch, const HVWorld *w,
         return 1;
     }
     return 0;
+}
+
+/* Progress on every tab button, including the ones that are not open. */
+static void push_rect(int *n, int *rx, int *ry, int *rw, int *rh, int maxn,
+                      int x, int y, int w, int h);
+
+static void paint_tab_bars(uint8_t *pix, int pitch, const HVWorld *w,
+                           int *n, int *rx, int *ry, int *rw, int *rh, int maxn)
+{
+    int tab;
+    for (tab = 0; tab < HV_TAB_COUNT; tab++) {
+        const HVQueue *q = &w->queue[tab];
+        int x, y, w, h, bx, by, bw;
+        if (q->n <= 0 || q->total <= 0) continue;
+        hv_ui_tab_rect(tab, &x, &y, &w, &h);
+        tab_bar_rect(x, y, w, h, &bx, &by, &bw);
+        fill_tab_bar(pix, pitch, bx, by, bw, q->progress, q->total);
+        push_rect(n, rx, ry, rw, rh, maxn, bx, by, bw, 2);
+    }
 }
 
 /* Fixed columns so a changing tick repaints five digits, not the
@@ -1058,6 +1528,43 @@ static int text_room(int y, int limit)
     return y + 8 < limit;
 }
 
+/* Screen position of the "$7500" line. Matches the walk in draw_side. */
+static int side_credit_pos(const HVWorld *w, int *x, int *y)
+{
+    int n, limit, yy;
+    *x = hv_ui.mini_x;
+    yy = hv_ui.mini_y + hv_ui.mini_size + 4;
+    n = hv_prod_tab_count(w->tab);
+    limit = hv_ui.tab_y - 2;
+    if (n > 0) {
+        int ix, iy, iw, ih;
+        hv_ui_item_rect(n - 1, n, &ix, &iy, &iw, &ih);
+        if (iy - 2 < limit) limit = iy - 2;
+    }
+    if (!text_room(yy, limit)) return 0;
+    yy += 10;
+    if (!text_room(yy, limit)) return 0;
+    *y = yy;
+    return 1;
+}
+
+static int paint_side_credits(uint8_t *pix, int pitch, const HVWorld *w,
+                              int *ox, int *oy, int *ow, int *oh)
+{
+    int x, y;
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    if (!side_credit_pos(w, &x, &y)) return 0;
+    /* '$' plus six digits. The rest of the line is the sidebar fill. */
+    fill_rect(pix, pitch, x, y, 48, 7, COL_SIDE, x0, y0, x1, y1);
+    draw_char(pix, pitch, x, y, '$', COL_BLACK);
+    draw_int(pix, pitch, x + 6, y, w->credits, COL_BLACK);
+    *ox = x;
+    *oy = y;
+    *ow = 48;
+    *oh = 7;
+    return 1;
+}
+
 static void draw_side(uint8_t *pix, int pitch, const HVWorld *w)
 {
     int x, y, n, pcol, limit, tab;
@@ -1136,8 +1643,10 @@ static void draw_side(uint8_t *pix, int pitch, const HVWorld *w)
     draw_items(pix, pitch, w);
     for (tab = 0; tab < HV_TAB_COUNT; tab++) {
         int rx, ry, rw, rh;
+        const HVQueue *q = &w->queue[tab];
         hv_ui_tab_rect(tab, &rx, &ry, &rw, &rh);
-        draw_tab(pix, pitch, rx, ry, rw, rh, k_tabs[tab], tab == w->tab);
+        draw_tab(pix, pitch, rx, ry, rw, rh, k_tabs[tab], tab == w->tab,
+                 q->n, q->progress, q->total);
     }
 }
 
@@ -1167,6 +1676,7 @@ static int g_tick;
 static int g_phase;
 static int g_ore;
 static unsigned g_side_hash, g_prog_hash;
+static int g_side_credits;
 static int g_cargo_vis;
 static const uint8_t *g_pix;
 static int g_vw, g_vh;
@@ -1201,6 +1711,7 @@ void hv_frame_reset(void)
     g_camr_on = 0;
     g_sf_ok = 0;
     g_cargo_vis = -1;
+    g_side_credits = -1;
 }
 
 static int ensure_cache(void)
@@ -1407,15 +1918,15 @@ static void actor_bbox(const HVWorld *w, const HVActor *a, int *x, int *y, int *
     int bx, by, boxw, boxh;
     if (aw < fw) aw = fw;
     if (ah < fh) ah = fh;
-    left = cx - aw / 2;
-    top = cy - ah / 2;
+    left = cx - (aw >> 1);
+    top = cy - (ah >> 1);
     right = left + aw;
     bottom = top + ah;
     /* Selection corners and the HP bar, matching draw_bars. */
     boxw = a->kind == HV_KIND_BLDG ? fw : 24;
     boxh = a->kind == HV_KIND_BLDG ? fh : 22;
-    bx = cx - boxw / 2 - 2;
-    by = cy - boxh / 2 - 6;
+    bx = cx - (boxw >> 1) - 2;
+    by = cy - (boxh >> 1) - 6;
     if (bx < left) left = bx;
     if (by < top) top = by;
     if (bx + boxw + 4 > right) right = bx + boxw + 4;
@@ -1458,13 +1969,13 @@ static unsigned hash_side(const HVWorld *w)
     unsigned h = 2166136261u;
     int t, i;
     const HVActor *sel = first_selected(w);
-    h = mix(h, (unsigned)w->credits);
     h = mix(h, (unsigned)w->power_out);
     h = mix(h, (unsigned)w->power_use);
     h = mix(h, (unsigned)hv_world_selected_count(w));
     h = mix(h, (unsigned)w->tab);
     h = mix(h, (unsigned)w->place_type);
-    h = mix(h, (unsigned)w->haul_cargo);
+    /* Credits are a single line. Cargo is drawn on the hauler, not here.
+       Neither one should repaint the whole sidebar. */
     if (sel) {
         h = mix(h, sel->type);
         h = mix(h, (unsigned)sel->hp);
@@ -1522,6 +2033,54 @@ static void save_snaps(const HVWorld *w)
     marquee_box(w, &g_mqx, &g_mqy, &g_mqw, &g_mqh, &g_mq);
 }
 
+/* One call copies every row of a dirty rectangle. A call per row
+   threw away the 256-byte instruction cache on the squad blob. */
+static void copy_rows(uint8_t *d, int dp, const uint8_t *s, int sp, int n, int rows)
+{
+    if (n <= 0 || rows <= 0) return;
+#if defined(__m68k__)
+    while (rows--) {
+        uint8_t *dd = d;
+        const uint8_t *ss = s;
+        int c = n;
+        if (c >= 8 && ((((unsigned)dd) | ((unsigned)ss)) & 1u) == 0) {
+            if (((((unsigned)dd) | ((unsigned)ss)) & 2u) == 2u) {
+                __asm__ volatile("move.w (%1)+,(%0)+" : "+a"(dd), "+a"(ss) : : "memory");
+                c -= 2;
+            }
+            if (c >= 4 && ((((unsigned)dd) | ((unsigned)ss)) & 3u) == 0) {
+                int blocks = c >> 2;
+                c &= 3;
+                __asm__ volatile(
+                    "subq.w #1,%2\n\t"
+                    "1: move.l (%1)+,(%0)+\n\t"
+                    "dbra %2,1b\n\t"
+                    : "+a"(dd), "+a"(ss), "+d"(blocks)
+                    :
+                    : "cc", "memory");
+            }
+        }
+        if (c > 0) {
+            __asm__ volatile(
+                "subq.w #1,%2\n\t"
+                "1: move.b (%1)+,(%0)+\n\t"
+                "dbra %2,1b\n\t"
+                : "+a"(dd), "+a"(ss), "+d"(c)
+                :
+                : "cc", "memory");
+        }
+        d += dp;
+        s += sp;
+    }
+#else
+    while (rows--) {
+        memcpy(d, s, (size_t)n);
+        d += dp;
+        s += sp;
+    }
+#endif
+}
+
 static void restore_rect(uint8_t *pix, int pitch, int x, int y, int w, int h)
 {
     int x0 = x;
@@ -1532,16 +2091,20 @@ static void restore_rect(uint8_t *pix, int pitch, int x, int y, int w, int h)
     int vy0 = hv_ui.view_y;
     int vx1 = vx0 + hv_ui.view_w;
     int vy1 = vy0 + hv_ui.view_h;
-    int yy;
     if (x0 < vx0) x0 = vx0;
     if (y0 < vy0) y0 = vy0;
     if (x1 > vx1) x1 = vx1;
     if (y1 > vy1) y1 = vy1;
     if (x0 >= x1 || y0 >= y1 || !g_cache) return;
-    for (yy = y0; yy < y1; yy++) {
-        memcpy(pix + yy * pitch + x0,
-               g_cache + (yy - vy0) * g_cache_w + (x0 - vx0),
-               (size_t)(x1 - x0));
+    {
+        int rows = y1 - y0;
+        int n = x1 - x0;
+#ifdef HV_PROF
+        hv_prof_restore_px += rows * n;
+#endif
+        copy_rows(pix + mul_pitch(y0, pitch) + x0, pitch,
+                  g_cache + mul_pitch(y0 - vy0, g_cache_w) + (x0 - vx0),
+                  g_cache_w, n, rows);
     }
 }
 
@@ -1614,8 +2177,12 @@ static void draw_actors_for_rects(uint8_t *pix, int pitch, const HVWorld *w,
                                   const int *rw, const int *rh, int nrect)
 {
     int r, nact = w->actor_count;
+    int abx[HV_MAX_ACTORS], aby[HV_MAX_ACTORS];
+    int abw[HV_MAX_ACTORS], abh[HV_MAX_ACTORS];
     if (nact > HV_MAX_ACTORS) nact = HV_MAX_ACTORS;
     sort_actors(w);
+    for (r = 0; r < nact; r++)
+        actor_bbox(w, &w->actors[g_order[r]], &abx[r], &aby[r], &abw[r], &abh[r]);
     /* Sprites first, then bars. A later rectangle must not paint a
        sprite over a selection mark already drawn into the overlap. */
     for (r = 0; r < nrect; r++) {
@@ -1627,11 +2194,9 @@ static void draw_actors_for_rects(uint8_t *pix, int pitch, const HVWorld *w,
         if (!clip_rect_to_view(&x0, &y0, &x1, &y1)) continue;
         set_clip(x0, y0, x1, y1);
         for (i = 0; i < nact; i++) {
-            int bx, by, bw, bh;
-            const HVActor *a = &w->actors[g_order[i]];
-            actor_bbox(w, a, &bx, &by, &bw, &bh);
-            if (!box_hit(bx, by, bw, bh, x0, y0, x1, y1)) continue;
-            draw_one_actor(pix, pitch, w, a);
+            if (!box_hit(abx[i], aby[i], abw[i], abh[i], x0, y0, x1 - x0, y1 - y0))
+                continue;
+            draw_one_actor(pix, pitch, w, &w->actors[g_order[i]]);
         }
     }
     for (r = 0; r < nrect; r++) {
@@ -1641,6 +2206,9 @@ static void draw_actors_for_rects(uint8_t *pix, int pitch, const HVWorld *w,
         int y1 = y0 + rh[r];
         if (!clip_rect_to_view(&x0, &y0, &x1, &y1)) continue;
         set_clip(x0, y0, x1, y1);
+#ifdef HV_PROF
+        hv_prof_bar_passes++;
+#endif
         draw_bars(pix, pitch, w);
         draw_marquee(pix, pitch, w);
     }
@@ -1826,6 +2394,35 @@ static void tighten_rects(int *n, int *rx, int *ry, int *rw, int *rh, int maxn)
     }
 }
 
+/* A squad mate's box often misses the previous one by a pixel, so the
+   list keeps several rects that all cover the same sprites. Fold a
+   pair when the union adds only a little empty ground. Each merge
+   drops one entry, so restarting the scan still finishes. */
+#define HV_MERGE_WASTE 512
+
+static void coalesce_rects(int *n, int *rx, int *ry, int *rw, int *rh)
+{
+    int i = 0;
+    while (i < *n) {
+        int j, merged = 0;
+        for (j = 0; j < *n; j++) {
+            if (j == i) continue;
+            if (region_of(rx[i], ry[i], rw[i], rh[i]) !=
+                region_of(rx[j], ry[j], rw[j], rh[j]))
+                continue;
+            if (union_waste(rx[i], ry[i], rw[i], rh[i],
+                            rx[j], ry[j], rw[j], rh[j]) > HV_MERGE_WASTE)
+                continue;
+            grow_rect(rx, ry, rw, rh, i, j);
+            drop_rect(n, rx, ry, rw, rh, j);
+            merged = 1;
+            break;
+        }
+        if (!merged) i++;
+        else i = 0;
+    }
+}
+
 int hv_frame(uint8_t *pix, int pitch, const HVWorld *w, int fps,
              int *rx, int *ry, int *rw, int *rh, int max_rects)
 {
@@ -1852,6 +2449,7 @@ int hv_frame(uint8_t *pix, int pitch, const HVWorld *w, int fps,
         g_ore = w->ore_seq;
         g_side_hash = hash_side(w);
         g_prog_hash = hash_prog(w);
+        g_side_credits = w->credits;
         g_cargo_vis = w->haul_cargo;
         save_snaps(w);
         push_rect(&n, rx, ry, rw, rh, max_rects, 0, 0, frame_w(), hv_ui.status_h);
@@ -1949,6 +2547,7 @@ int hv_frame(uint8_t *pix, int pitch, const HVWorld *w, int fps,
                 push_rect(&vn, vx, vy, vw, vh, 40, mx, my, mw, mh);
         }
         if (vn > 0) {
+            coalesce_rects(&vn, vx, vy, vw, vh);
             for (i = 0; i < vn; i++)
                 restore_rect(pix, pitch, vx[i], vy[i], vw[i], vh[i]);
             draw_actors_for_rects(pix, pitch, w, vx, vy, vw, vh, vn);
@@ -1966,11 +2565,19 @@ int hv_frame(uint8_t *pix, int pitch, const HVWorld *w, int fps,
                   hv_ui.side_w, hv_ui.side_h);
         g_side_hash = sh;
         g_prog_hash = ph;
+        g_side_credits = w->credits;
     } else {
+        if (w->credits != g_side_credits) {
+            int bx, by, bw, bh;
+            if (paint_side_credits(pix, pitch, w, &bx, &by, &bw, &bh))
+                push_rect(&n, rx, ry, rw, rh, max_rects, bx, by, bw, bh);
+            g_side_credits = w->credits;
+        }
         if (ph != g_prog_hash) {
             int bx, by, bw, bh;
             if (paint_queue_bar(pix, pitch, w, &bx, &by, &bw, &bh))
                 push_rect(&n, rx, ry, rw, rh, max_rects, bx, by, bw, bh);
+            paint_tab_bars(pix, pitch, w, &n, rx, ry, rw, rh, max_rects);
             g_prog_hash = ph;
         }
         mini_sync(pix, pitch, w, &n, rx, ry, rw, rh, max_rects);

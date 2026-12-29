@@ -1,8 +1,15 @@
 /* OpenHV Classic — GPLv3. A* with corner-cutting prevention.
    Scratch buffers are static so the 68020 stack stays small. */
 #include "hv_path.h"
+#include "hv_prof.h"
 
 #include <string.h>
+
+#ifdef HV_PROF
+int hv_prof_paths;
+int hv_prof_expanded;
+clock_t hv_prof_path_clk;
+#endif
 
 #define HV_PATH_MAX_DIM 48
 
@@ -87,6 +94,9 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
     static const int costs[8] = {10, 10, 10, 10, 14, 14, 14, 14};
     int start, goal, expansions, best, best_h;
     HVHeapItem item;
+#ifdef HV_PROF
+    clock_t prof_t0 = 0;
+#endif
 
     if (reached) *reached = 0;
     if (!blocked || !ox || !oy || max_path <= 0) return 0;
@@ -104,6 +114,10 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
         g_seen = 1;
     }
     g_heap_n = 0;
+#ifdef HV_PROF
+    prof_t0 = clock();
+    hv_prof_paths++;
+#endif
     g_stamp[start] = g_seen;
     g_gscore[start] = 0;
     g_parent[start] = -1;
@@ -121,6 +135,9 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
         if (g_gscore[cur] != item.g) continue;
         g_closed[cur] = 1;
         expansions++;
+#ifdef HV_PROF
+        hv_prof_expanded++;
+#endif
         cx = cur % mw;
         cy = cur / mw;
         h = heuristic(cx, cy, x1, y1);
@@ -156,7 +173,12 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
         }
     }
 
-    if (best == start) return 0;
+    if (best == start) {
+#ifdef HV_PROF
+        hv_prof_path_clk += clock() - prof_t0;
+#endif
+        return 0;
+    }
 
     {
         int n = 0;
@@ -191,6 +213,9 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
                 oy[i] = (uint8_t)(c / mw);
             }
         }
+#ifdef HV_PROF
+        hv_prof_path_clk += clock() - prof_t0;
+#endif
         return n;
     }
 }
