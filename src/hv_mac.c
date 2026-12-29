@@ -38,6 +38,9 @@ typedef struct HVCtab {
     ColorSpec spec[256];
 } HVCtab;
 
+/* noGrowDocProc draws its title bar above the content rect. */
+enum { kTitleBarHeight = 20 };
+
 static HVWorld g_world;
 static WindowPtr g_win;
 static GWorldPtr g_gw;
@@ -45,6 +48,23 @@ static Rect g_drag;
 static int g_fps;
 
 static void present(void);
+
+/* The Macintosh Display Card 8-24 boots in 1-bit. Ask for 8-bit colour
+   before any window exists. Deeper modes are left alone, and a card
+   that cannot switch is not a fatal error: the 8-bit GWorld still blits. */
+static void prefer_8bit(void)
+{
+    GDHandle gd;
+    short depth;
+
+    gd = GetMainDevice();
+    if (!gd || !(*gd)->gdPMap) return;
+    depth = (*(*gd)->gdPMap)->pixelSize;
+    if (depth >= 8) return;
+    if (HasDepth(gd, 8, 1, 1))
+        SetDepth(gd, 8, 1, 1);
+    DrawMenuBar();
+}
 
 static short hi_word(long value)
 {
@@ -124,25 +144,48 @@ static int open_screen(void)
     CTabHandle ctab;
     QDErr err;
     Str255 title;
-    short top, left;
+    GDHandle gd;
+    short top, left, menu_h, proc;
 
-    screen = qd.screenBits.bounds;
-    top = (short)(screen.top + 20);
+    prefer_8bit();
+
+    gd = GetMainDevice();
+    if (gd)
+        screen = (*gd)->gdRect;
+    else
+        screen = qd.screenBits.bounds;
+    menu_h = GetMBarHeight();
+    if (menu_h <= 0) menu_h = 20;
+
+    /* Keep the 640x480 content under the menu bar. A title bar on a
+       640x480 display would push the map off the bottom, so drop it and
+       use a plain window. Clip only the rows that still cannot fit.
+       CopyBits uses equal rects, so nothing is scaled. */
+    proc = noGrowDocProc;
+    top = (short)(screen.top + menu_h + kTitleBarHeight);
+    if ((short)(top + HV_SCREEN_H) > screen.bottom) {
+        proc = plainDBox;
+        top = (short)(screen.top + menu_h);
+    }
     left = screen.left;
-    if (screen.right - screen.left >= HV_SCREEN_W)
+    if ((short)(screen.right - screen.left) >= HV_SCREEN_W)
         left = (short)(screen.left + (screen.right - screen.left - HV_SCREEN_W) / 2);
     bounds.top = top;
     bounds.left = left;
     bounds.bottom = (short)(top + HV_SCREEN_H);
     bounds.right = (short)(left + HV_SCREEN_W);
+    if (bounds.bottom > screen.bottom) bounds.bottom = screen.bottom;
+    if (bounds.right > screen.right) bounds.right = screen.right;
+    if (bounds.left < screen.left) bounds.left = screen.left;
+    if (bounds.bottom <= bounds.top || bounds.right <= bounds.left) return 0;
 
     title[0] = 14;
     memcpy(title + 1, "OpenHV Classic", 14);
-    g_win = NewCWindow(0, &bounds, title, true, noGrowDocProc, (WindowPtr)-1, true, 0);
+    g_win = NewCWindow(0, &bounds, title, true, proc, (WindowPtr)-1, true, 0);
     if (!g_win) return 0;
 
     g_drag = screen;
-    g_drag.top = (short)(screen.top + 20);
+    g_drag.top = (short)(screen.top + menu_h);
     InsetRect(&g_drag, 4, 4);
 
     ctab = make_clut();
@@ -197,10 +240,12 @@ static void present(void)
     sync_seed(pm);
     GetGWorld(&savePort, &saveDev);
     SetGWorld((CGrafPtr)g_win, GetMainDevice());
+    /* Match the window. A shorter port (menu bar on a 640x480 screen)
+       shows the top of the frame 1:1 instead of scaling it. */
     src.top = 0;
     src.left = 0;
-    src.bottom = HV_SCREEN_H;
-    src.right = HV_SCREEN_W;
+    src.bottom = (short)(g_win->portRect.bottom - g_win->portRect.top);
+    src.right = (short)(g_win->portRect.right - g_win->portRect.left);
     CopyBits((BitMap *)*pm, &((GrafPtr)g_win)->portBits, &src, &g_win->portRect,
              srcCopy, 0);
     SetGWorld(savePort, saveDev);
