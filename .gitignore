@@ -1,0 +1,9 @@
+build-68k/
+build-ppc/
+build-host/
+dist/
+*.log
+*.done
+run-*.sh
+tests/test_core
+.DS_Store
