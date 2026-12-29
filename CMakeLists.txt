@@ -13,3 +13,4 @@ add_application(OpenHV
 )
 
 target_include_directories(OpenHV PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(OpenHV PRIVATE -O2)

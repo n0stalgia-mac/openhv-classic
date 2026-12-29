@@ -46,8 +46,13 @@ static WindowPtr g_win;
 static GWorldPtr g_gw;
 static Rect g_drag;
 static int g_fps;
+static int g_frames;
+static unsigned long g_next_sim;
+static unsigned long g_fps_stamp;
 
-static void present(void);
+static int present(void);
+static void catch_up(void);
+static void note_fps(void);
 
 /* The Macintosh Display Card 8-24 boots in 1-bit. Ask for 8-bit colour
    before any window exists. Deeper modes are left alone, and a card
@@ -60,7 +65,9 @@ static void prefer_8bit(void)
     gd = GetMainDevice();
     if (!gd || !(*gd)->gdPMap) return;
     depth = (*(*gd)->gdPMap)->pixelSize;
-    if (depth >= 8) return;
+    /* Match the 8-bit GWorld. A deeper screen makes CopyBits colour-match
+       every frame, which is most of the cost on an 8-bit game. */
+    if (depth == 8) return;
     if (HasDepth(gd, 8, 1, 1))
         SetDepth(gd, 8, 1, 1);
     DrawMenuBar();
@@ -146,6 +153,7 @@ static int open_screen(void)
     Str255 title;
     GDHandle gd;
     short top, left, menu_h, proc;
+    int screen_w, screen_h, vis_h;
 
     prefer_8bit();
 
@@ -156,24 +164,29 @@ static int open_screen(void)
         screen = qd.screenBits.bounds;
     menu_h = GetMBarHeight();
     if (menu_h <= 0) menu_h = 20;
+    screen_w = screen.right - screen.left;
+    screen_h = screen.bottom - screen.top;
+    vis_h = screen_h - menu_h;
+    if (vis_h < 1) vis_h = 1;
+    /* Lay the frame out for the rows under the menu bar. On a 640x480
+       desktop that is 460. The window content is exactly that tall, so
+       the tabs are not clipped and CopyBits does not scale. */
+    hv_ui_init(screen_w, vis_h);
 
-    /* Keep the 640x480 content under the menu bar. A title bar on a
-       640x480 display would push the map off the bottom, so drop it and
-       use a plain window. Clip only the rows that still cannot fit.
-       CopyBits uses equal rects, so nothing is scaled. */
-    proc = noGrowDocProc;
-    top = (short)(screen.top + menu_h + kTitleBarHeight);
-    if ((short)(top + HV_SCREEN_H) > screen.bottom) {
-        proc = plainDBox;
-        top = (short)(screen.top + menu_h);
+    proc = plainDBox;
+    top = (short)(screen.top + menu_h);
+    if (!hv_ui.short_screen &&
+        (short)(top + kTitleBarHeight + hv_ui.frame_h) <= screen.bottom) {
+        proc = noGrowDocProc;
+        top = (short)(top + kTitleBarHeight);
     }
     left = screen.left;
-    if ((short)(screen.right - screen.left) >= HV_SCREEN_W)
-        left = (short)(screen.left + (screen.right - screen.left - HV_SCREEN_W) / 2);
+    if (screen_w >= hv_ui.frame_w)
+        left = (short)(screen.left + (screen_w - hv_ui.frame_w) / 2);
     bounds.top = top;
     bounds.left = left;
-    bounds.bottom = (short)(top + HV_SCREEN_H);
-    bounds.right = (short)(left + HV_SCREEN_W);
+    bounds.bottom = (short)(top + hv_ui.frame_h);
+    bounds.right = (short)(left + hv_ui.frame_w);
     if (bounds.bottom > screen.bottom) bounds.bottom = screen.bottom;
     if (bounds.right > screen.right) bounds.right = screen.right;
     if (bounds.left < screen.left) bounds.left = screen.left;
@@ -192,8 +205,8 @@ static int open_screen(void)
     if (!ctab) return 0;
     gwr.top = 0;
     gwr.left = 0;
-    gwr.bottom = HV_SCREEN_H;
-    gwr.right = HV_SCREEN_W;
+    gwr.bottom = (short)hv_ui.frame_h;
+    gwr.right = (short)hv_ui.frame_w;
     err = NewGWorld(&g_gw, 8, &gwr, ctab, 0, 0);
     if (err != noErr || !g_gw) {
         SetPort((GrafPtr)g_win);
@@ -221,35 +234,78 @@ static void sync_seed(PixMapHandle pm)
     (*(*pm)->pmTable)->ctSeed = (*dev)->ctSeed;
 }
 
-static void present(void)
+static int present(void)
 {
     PixMapHandle pm;
     CGrafPtr savePort;
     GDHandle saveDev;
     Ptr base;
-    Rect src;
-    int pitch;
+    int pitch, n, i, copied;
+    int rx[16], ry[16], rw[16], rh[16];
 
-    if (!g_gw || !g_win) return;
+    if (!g_gw || !g_win) return 0;
     pm = GetGWorldPixMap(g_gw);
-    if (!LockPixels(pm)) return;
+    if (!LockPixels(pm)) return 0;
     base = GetPixBaseAddr(pm);
     pitch = (int)((*pm)->rowBytes & 0x3FFF);
-    if (base && pitch >= HV_SCREEN_W)
-        hv_render(&g_world, (uint8_t *)base, pitch, g_fps);
+    n = 0;
+    if (base && pitch >= hv_ui.frame_w)
+        n = hv_frame((uint8_t *)base, pitch, &g_world, g_fps, rx, ry, rw, rh, 16);
+    if (n <= 0) {
+        UnlockPixels(pm);
+        return 0;
+    }
+    /* Same depth and the same ctSeed: CopyBits copies indexes, it does
+       not walk the palette. */
     sync_seed(pm);
     GetGWorld(&savePort, &saveDev);
     SetGWorld((CGrafPtr)g_win, GetMainDevice());
-    /* Match the window. A shorter port (menu bar on a 640x480 screen)
-       shows the top of the frame 1:1 instead of scaling it. */
-    src.top = 0;
-    src.left = 0;
-    src.bottom = (short)(g_win->portRect.bottom - g_win->portRect.top);
-    src.right = (short)(g_win->portRect.right - g_win->portRect.left);
-    CopyBits((BitMap *)*pm, &((GrafPtr)g_win)->portBits, &src, &g_win->portRect,
-             srcCopy, 0);
+    copied = 0;
+    for (i = 0; i < n; i++) {
+        Rect src, dst;
+        if (rw[i] <= 0 || rh[i] <= 0) continue;
+        src.top = (short)ry[i];
+        src.left = (short)rx[i];
+        src.bottom = (short)(ry[i] + rh[i]);
+        src.right = (short)(rx[i] + rw[i]);
+        dst.top = (short)(g_win->portRect.top + ry[i]);
+        dst.left = (short)(g_win->portRect.left + rx[i]);
+        dst.bottom = (short)(dst.top + rh[i]);
+        dst.right = (short)(dst.left + rw[i]);
+        CopyBits((BitMap *)*pm, &((GrafPtr)g_win)->portBits, &src, &dst, srcCopy, 0);
+        copied++;
+    }
     SetGWorld(savePort, saveDev);
     UnlockPixels(pm);
+    if (copied) g_frames++;
+    return copied;
+}
+
+static void catch_up(void)
+{
+    unsigned long now = TickCount();
+    int steps = 0;
+    /* 30 Hz sim from TickCount. Catch up the debt instead of dropping
+       it. A multi-second stall (a modal dialog, or the old pathfinding
+       hitch) keeps at most about three seconds so the loop cannot wedge. */
+    while ((long)(now - g_next_sim) >= 0 && steps < 90) {
+        hv_world_tick(&g_world);
+        g_next_sim += 2;
+        steps++;
+    }
+    if (steps == 90 && (long)(now - g_next_sim) > 600)
+        g_next_sim = now - 180;
+}
+
+static void note_fps(void)
+{
+    unsigned long now = TickCount();
+    unsigned long elapsed = now - g_fps_stamp;
+    if (elapsed >= 60 && elapsed > 0) {
+        g_fps = (int)((g_frames * 60L) / (long)elapsed);
+        g_frames = 0;
+        g_fps_stamp = now;
+    }
 }
 
 static void handle_menu(short menu, short item)
@@ -259,6 +315,7 @@ static void handle_menu(short menu, short item)
     case kMenuApple:
         if (item == kAppleAbout) {
             NoteAlert(128, 0);
+            hv_frame_reset();
             present();
         } else if (item > 2) {
             Str255 name;
@@ -328,13 +385,14 @@ static void track_content(const EventRecord *ev)
     GlobalToLocal(&pt);
     hv_world_mouse_down(&g_world, pt.h, pt.v, shift);
     while (StillDown()) {
+        catch_up();
         GetMouse(&pt);
         hv_world_mouse_move(&g_world, pt.h, pt.v);
         present();
+        note_fps();
     }
     GetMouse(&pt);
     hv_world_mouse_up(&g_world, pt.h, pt.v, shift);
-    present();
 }
 
 static void handle_mouse(EventRecord *ev)
@@ -378,10 +436,10 @@ static void handle_event(EventRecord *ev)
     case keyDown:
     case autoKey:
         handle_key(ev);
-        present();
         break;
     case updateEvt:
         BeginUpdate((WindowPtr)ev->message);
+        hv_frame_reset();
         present();
         EndUpdate((WindowPtr)ev->message);
         break;
@@ -400,40 +458,28 @@ static void handle_event(EventRecord *ev)
 int main(void)
 {
     EventRecord ev;
-    unsigned long next_sim;
-    unsigned long fps_stamp;
-    int frames = 0;
 
     toolbox_init();
     menus_init();
     if (!open_screen()) return 1;
+    hv_frame_reset();
     hv_world_init(&g_world);
+    g_fps_stamp = TickCount();
+    g_next_sim = g_fps_stamp + 2;
     present();
-    next_sim = TickCount() + 2;
-    fps_stamp = TickCount();
     while (!g_world.quit) {
-        unsigned long now;
-        WaitNextEvent(everyEvent, &ev, 1, 0);
+        unsigned long now = TickCount();
+        long sleep = (long)(g_next_sim - now);
+        if (sleep < 0) sleep = 0;
+        if (sleep > 4) sleep = 4;
+        WaitNextEvent(everyEvent, &ev, (unsigned long)sleep, 0);
         if (ev.what != nullEvent) handle_event(&ev);
         if (g_world.quit) break;
-        now = TickCount();
-        if ((long)(now - next_sim) >= 0) {
-            int steps = 0;
-            while ((long)(now - next_sim) >= 0 && steps < 4) {
-                hv_world_tick(&g_world);
-                next_sim += 2;
-                steps++;
-            }
-            if ((long)(now - next_sim) > 8) next_sim = now + 2;
-            frames++;
-            if ((long)(now - fps_stamp) >= 60) {
-                g_fps = frames;
-                frames = 0;
-                fps_stamp = now;
-            }
-            present();
-        }
+        catch_up();
+        present();
+        note_fps();
     }
     if (g_gw) DisposeGWorld(g_gw);
+    hv_frame_reset();
     return 0;
 }

@@ -36,6 +36,11 @@ static void set_res(HVMap *m, int x, int y, int res, int var)
     if (hv_map_terrain_blocks(m->kind[i])) return;
     m->res[i] = (uint8_t)res;
     m->res_var[i] = (uint8_t)var;
+    {
+        int density = (var % 3) + 1;
+        int base = res == HV_RES_GOLD ? HV_GOLD_CELL : HV_IRON_CELL;
+        m->ore[i] = (uint16_t)(base * density);
+    }
 }
 
 static void disk(HVMap *m, int cx, int cy, int r2, int kind, int var, int blocked)
@@ -204,6 +209,38 @@ int hv_map_res_var_at(const HVMap *m, int x, int y)
 {
     if (!hv_map_in(x, y)) return 0;
     return m->res_var[idx(x, y)];
+}
+
+int hv_map_ore_at(const HVMap *m, int x, int y)
+{
+    if (!hv_map_in(x, y)) return 0;
+    return m->ore[idx(x, y)];
+}
+
+int hv_map_take_ore(HVMap *m, int x, int y, int n, int *res_out)
+{
+    int i, have, take;
+    if (!hv_map_in(x, y) || n <= 0) return 0;
+    i = idx(x, y);
+    have = m->ore[i];
+    if (have <= 0) return 0;
+    if (res_out) *res_out = m->res[i];
+    take = have < n ? have : n;
+    m->ore[i] = (uint16_t)(have - take);
+    if (m->ore[i] == 0) {
+        m->res[i] = HV_RES_NONE;
+        m->res_var[i] = 0;
+    }
+    return take;
+}
+
+int hv_map_ore_total(const HVMap *m, int res)
+{
+    int i, n = 0;
+    for (i = 0; i < HV_MAP_W * HV_MAP_H; i++) {
+        if (m->res[i] == res) n += m->ore[i];
+    }
+    return n;
 }
 
 void hv_map_block_rect(HVMap *m, int x, int y, int w, int h)

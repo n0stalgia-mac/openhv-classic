@@ -20,6 +20,16 @@ typedef struct HVHeapItem {
 static HVHeapItem g_heap[4096];
 static int g_heap_n;
 
+/* Per-search stamp. A full memset of the score grids is a large part
+   of an unoptimized 68020 A*; untouched cells stay stale and are ignored. */
+static uint16_t g_stamp[HV_PATH_MAX_DIM * HV_PATH_MAX_DIM];
+static uint16_t g_seen;
+
+static int cell_live(int i)
+{
+    return g_stamp[i] == g_seen;
+}
+
 static void heap_push(int f, int g, int idx)
 {
     int i;
@@ -75,7 +85,7 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
     static const int dxs[8] = {1, -1, 0, 0, 1, 1, -1, -1};
     static const int dys[8] = {0, 0, 1, -1, 1, -1, 1, -1};
     static const int costs[8] = {10, 10, 10, 10, 14, 14, 14, 14};
-    int start, goal, expansions, best, best_h, cells;
+    int start, goal, expansions, best, best_h;
     HVHeapItem item;
 
     if (reached) *reached = 0;
@@ -89,15 +99,15 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
     if (blocked[start] || blocked[goal]) return 0;
     if (budget <= 0) budget = 1024;
 
-    cells = HV_PATH_MAX_DIM * HV_PATH_MAX_DIM;
-    memset(g_gscore, 0xff, sizeof g_gscore);
-    memset(g_parent, 0xff, sizeof g_parent);
-    memset(g_closed, 0, (size_t)cells);
+    if (++g_seen == 0) {
+        memset(g_stamp, 0, sizeof g_stamp);
+        g_seen = 1;
+    }
     g_heap_n = 0;
-    (void)cells;
-
+    g_stamp[start] = g_seen;
     g_gscore[start] = 0;
     g_parent[start] = -1;
+    g_closed[start] = 0;
     heap_push(heuristic(x0, y0, x1, y1), 0, start);
     best = start;
     best_h = heuristic(x0, y0, x1, y1);
@@ -107,7 +117,7 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
         int cur = item.idx;
         int cx, cy, k, h;
         if (cur < 0) continue;
-        if (g_closed[cur]) continue;
+        if (!cell_live(cur) || g_closed[cur]) continue;
         if (g_gscore[cur] != item.g) continue;
         g_closed[cur] = 1;
         expansions++;
@@ -135,9 +145,11 @@ int hv_astar(const uint8_t *blocked, int mw, int mh,
             if (dxs[k] != 0 && dys[k] != 0) {
                 if (blocked[cy * mw + nx] || blocked[ny * mw + cx]) continue;
             }
-            if (g_closed[ni]) continue;
+            if (cell_live(ni) && g_closed[ni]) continue;
             ng = (int)g_gscore[cur] + costs[k];
-            if (g_gscore[ni] >= 0 && ng >= g_gscore[ni]) continue;
+            if (cell_live(ni) && g_gscore[ni] >= 0 && ng >= g_gscore[ni]) continue;
+            g_stamp[ni] = g_seen;
+            g_closed[ni] = 0;
             g_gscore[ni] = (int16_t)ng;
             g_parent[ni] = (int16_t)cur;
             heap_push(ng + heuristic(nx, ny, x1, y1), ng, ni);
