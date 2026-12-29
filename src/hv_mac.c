@@ -49,6 +49,14 @@ static int g_fps;
 static int g_frames;
 static unsigned long g_next_sim;
 static unsigned long g_fps_stamp;
+static unsigned long g_last_wne;
+static unsigned long g_draw_acc, g_copy_acc, g_wait_acc;
+static unsigned long g_copy_n, g_pix_acc, g_hv_n;
+static int g_depth_src, g_depth_dst, g_seed_match;
+static int g_locked;
+static PixMapHandle g_pm;
+static Ptr g_base;
+static int g_pitch;
 
 static int present(void);
 static void catch_up(void);
@@ -222,42 +230,65 @@ static int open_screen(void)
     return 1;
 }
 
-static void sync_seed(PixMapHandle pm)
+/* CopyBits colour-matches when the seeds differ, even at the same
+   depth. The destination is the window pixmap, not the device, so the
+   seed has to come from there. Depths are remembered for the status
+   counters: "8=8" means both are 8-bit and the seed was copied. */
+static void sync_seed(PixMapHandle src)
 {
-    GDHandle gd;
-    CTabHandle dev;
-    if (!pm || !(*pm)->pmTable) return;
-    gd = GetMainDevice();
-    if (!gd || !(*gd)->gdPMap) return;
-    dev = (*(*gd)->gdPMap)->pmTable;
-    if (!dev) return;
-    (*(*pm)->pmTable)->ctSeed = (*dev)->ctSeed;
+    PixMapHandle dst;
+    CTabHandle st, dt;
+    g_depth_src = 0;
+    g_depth_dst = 0;
+    g_seed_match = 0;
+    if (!src || !*src || !g_win) return;
+    g_depth_src = (*src)->pixelSize;
+    dst = ((CGrafPtr)g_win)->portPixMap;
+    if (!dst || !*dst) return;
+    g_depth_dst = (*dst)->pixelSize;
+    st = (*src)->pmTable;
+    dt = (*dst)->pmTable;
+    if (!st || !dt || !*st || !*dt) return;
+    (*st)->ctSeed = (*dt)->ctSeed;
+    g_seed_match = (*st)->ctSeed == (*dt)->ctSeed;
+}
+
+/* Lock once. Unlocking a 300 KB GWorld every frame lets the Memory
+   Manager move it, which is a full copy on a 16-bit bus. */
+static int screen_base(void)
+{
+    if (g_locked && g_base && g_pitch >= hv_ui.frame_w) return 1;
+    if (!g_gw) return 0;
+    g_pm = GetGWorldPixMap(g_gw);
+    if (!g_pm || !LockPixels(g_pm)) return 0;
+    g_base = GetPixBaseAddr(g_pm);
+    g_pitch = (int)((*g_pm)->rowBytes & 0x3FFF);
+    g_locked = g_base != 0;
+    return g_locked && g_pitch >= hv_ui.frame_w;
 }
 
 static int present(void)
 {
-    PixMapHandle pm;
     CGrafPtr savePort;
     GDHandle saveDev;
-    Ptr base;
-    int pitch, n, i, copied;
-    int rx[16], ry[16], rw[16], rh[16];
+    unsigned long t0, t1;
+    int n, i, copied;
+    int rx[32], ry[32], rw[32], rh[32];
 
     if (!g_gw || !g_win) return 0;
-    pm = GetGWorldPixMap(g_gw);
-    if (!LockPixels(pm)) return 0;
-    base = GetPixBaseAddr(pm);
-    pitch = (int)((*pm)->rowBytes & 0x3FFF);
-    n = 0;
-    if (base && pitch >= hv_ui.frame_w)
-        n = hv_frame((uint8_t *)base, pitch, &g_world, g_fps, rx, ry, rw, rh, 16);
-    if (n <= 0) {
-        UnlockPixels(pm);
-        return 0;
-    }
+    if (!screen_base()) return 0;
+    g_hv_n++;
+    t0 = TickCount();
+    n = hv_frame((uint8_t *)g_base, g_pitch, &g_world, g_fps, rx, ry, rw, rh, 32);
+    t1 = TickCount();
+    g_draw_acc += t1 - t0;
+    sync_seed(g_pm);
+    if (n <= 0) return 0;
     /* Same depth and the same ctSeed: CopyBits copies indexes, it does
-       not walk the palette. */
-    sync_seed(pm);
+       not walk the palette. One call per tight rectangle. A single
+       union of the status strip and both minimap clusters would be
+       most of the window. */
+    t0 = TickCount();
     GetGWorld(&savePort, &saveDev);
     SetGWorld((CGrafPtr)g_win, GetMainDevice());
     copied = 0;
@@ -272,11 +303,14 @@ static int present(void)
         dst.left = (short)(g_win->portRect.left + rx[i]);
         dst.bottom = (short)(dst.top + rh[i]);
         dst.right = (short)(dst.left + rw[i]);
-        CopyBits((BitMap *)*pm, &((GrafPtr)g_win)->portBits, &src, &dst, srcCopy, 0);
+        CopyBits((BitMap *)*g_pm, &((GrafPtr)g_win)->portBits, &src, &dst, srcCopy, 0);
+        g_copy_n++;
+        g_pix_acc += (unsigned long)rw[i] * (unsigned long)rh[i];
         copied++;
     }
     SetGWorld(savePort, saveDev);
-    UnlockPixels(pm);
+    t1 = TickCount();
+    g_copy_acc += t1 - t0;
     if (copied) g_frames++;
     return copied;
 }
@@ -302,8 +336,25 @@ static void note_fps(void)
     unsigned long now = TickCount();
     unsigned long elapsed = now - g_fps_stamp;
     if (elapsed >= 60 && elapsed > 0) {
+        HVDiag d;
         g_fps = (int)((g_frames * 60L) / (long)elapsed);
+        d.frames = (int)((g_hv_n * 60L) / (long)elapsed);
+        d.copies = (int)((g_copy_n * 60L) / (long)elapsed);
+        d.pixels = (int)((g_pix_acc * 60L) / (long)elapsed);
+        d.draw_ticks = (int)((g_draw_acc * 60L) / (long)elapsed);
+        d.copy_ticks = (int)((g_copy_acc * 60L) / (long)elapsed);
+        d.wait_ticks = (int)((g_wait_acc * 60L) / (long)elapsed);
+        d.depth_src = g_depth_src;
+        d.depth_dst = g_depth_dst;
+        d.seed_match = g_seed_match;
+        hv_frame_set_diag(&d);
         g_frames = 0;
+        g_hv_n = 0;
+        g_copy_n = 0;
+        g_pix_acc = 0;
+        g_draw_acc = 0;
+        g_copy_acc = 0;
+        g_wait_acc = 0;
         g_fps_stamp = now;
     }
 }
@@ -370,6 +421,12 @@ static void handle_key(EventRecord *ev)
         case 'H': key = HV_KEY_BASE; break;
         case 'E': key = HV_KEY_ENEMY; break;
         case 'Q': key = HV_KEY_QUIT; break;
+        case 'Z': key = HV_KEY_QUEUE_GEN; break;
+        case 'F': key = HV_KEY_QUEUE_FACT; break;
+        case 'T': key = HV_KEY_QUEUE_TURRET; break;
+        case 'V': key = HV_KEY_QUEUE_VEH; break;
+        case 'I': key = HV_KEY_QUEUE_INF; break;
+        case 'P': key = HV_KEY_PLACE; break;
         default: break;
         }
     }
@@ -465,20 +522,33 @@ int main(void)
     hv_frame_reset();
     hv_world_init(&g_world);
     g_fps_stamp = TickCount();
+    g_last_wne = g_fps_stamp;
     g_next_sim = g_fps_stamp + 2;
     present();
     while (!g_world.quit) {
         unsigned long now = TickCount();
         long sleep = (long)(g_next_sim - now);
-        if (sleep < 0) sleep = 0;
-        if (sleep > 4) sleep = 4;
-        WaitNextEvent(everyEvent, &ev, (unsigned long)sleep, 0);
-        if (ev.what != nullEvent) handle_event(&ev);
+        int due = sleep <= 0;
+        int pending;
+        /* Sleep only until the next sim tick, and skip the event
+           manager when a frame is already due. WaitNextEvent(0) is
+           still a trap, so yield at about 8 Hz while catching up. */
+        pending = EventAvail(everyEvent, &ev);
+        if (pending || !due || (now - g_last_wne) >= 8) {
+            unsigned long t0 = TickCount();
+            if (sleep < 0 || pending) sleep = 0;
+            if (sleep > 2) sleep = 2;
+            WaitNextEvent(everyEvent, &ev, (unsigned long)sleep, 0);
+            g_wait_acc += TickCount() - t0;
+            g_last_wne = TickCount();
+            if (ev.what != nullEvent) handle_event(&ev);
+        }
         if (g_world.quit) break;
         catch_up();
         present();
         note_fps();
     }
+    if (g_locked && g_pm) UnlockPixels(g_pm);
     if (g_gw) DisposeGWorld(g_gw);
     hv_frame_reset();
     return 0;

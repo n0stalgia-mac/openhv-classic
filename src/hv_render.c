@@ -130,8 +130,15 @@ static void fill_rect(uint8_t *pix, int pitch, int x, int y, int w, int h, int c
     if (x + w > x1) w = x1 - x;
     if (y + h > y1) h = y1 - y;
     if (w <= 0 || h <= 0) return;
-    for (yy = y; yy < y + h; yy++)
-        memset(pix + yy * pitch + x, c, (size_t)w);
+    /* One multiply, then a row step. yy * pitch in this loop is a
+       libgcc call on the 68020. */
+    {
+        uint8_t *row = pix + y * pitch + x;
+        for (yy = 0; yy < h; yy++) {
+            memset(row, c, (size_t)w);
+            row += pitch;
+        }
+    }
 }
 
 static void frame_rect(uint8_t *pix, int pitch, int x, int y, int w, int h, int c,
@@ -144,14 +151,82 @@ static void frame_rect(uint8_t *pix, int pitch, int x, int y, int w, int h, int 
     fill_rect(pix, pitch, x + w - 1, y, 1, h, c, x0, y0, x1, y1);
 }
 
+/* Remap tables turn the faction ramp into one indexed load per pixel.
+   The 68k build inlines nothing across a call, and a call per pixel
+   is most of a sprite. */
+static uint8_t g_remap[2][256];
+static int g_remap_ready;
+
+static void ensure_remap(void)
+{
+    int i;
+    if (g_remap_ready) return;
+    for (i = 0; i < 256; i++) {
+        g_remap[0][i] = (uint8_t)hv_remap_index(HV_OWNER_YI, i);
+        g_remap[1][i] = (uint8_t)hv_remap_index(HV_OWNER_SC, i);
+    }
+    g_remap_ready = 1;
+}
+
+static void copy_opaque(uint8_t *dst, const uint8_t *src, int n)
+{
+    /* Word and long moves only when both addresses are aligned.
+       A 68020 tolerates a misaligned move, but it costs extra cycles. */
+    if ((((uintptr_t)dst | (uintptr_t)src) & 1) == 0) {
+        while (n >= 4 && (((uintptr_t)dst | (uintptr_t)src) & 2) == 0) {
+            memcpy(dst, src, 4);
+            dst += 4;
+            src += 4;
+            n -= 4;
+        }
+        while (n >= 2) {
+            memcpy(dst, src, 2);
+            dst += 2;
+            src += 2;
+            n -= 2;
+        }
+    }
+    while (n > 0) {
+        *dst++ = *src++;
+        n--;
+    }
+}
+
 static void blit_span(uint8_t *dst, const uint8_t *src, int n, int owner)
 {
-    int x;
-    for (x = 0; x < n; x++) {
-        int c = src[x];
-        if (c == 0) continue;
-        if (owner >= 0) c = hv_remap_index(owner, c);
-        dst[x] = (uint8_t)c;
+    const uint8_t *table = 0;
+    int x = 0;
+    ensure_remap();
+    if (owner == HV_OWNER_YI) table = g_remap[0];
+    else if (owner == HV_OWNER_SC) table = g_remap[1];
+    if (!table) {
+        while (x < n) {
+            int start;
+            if (src[x] == 0) {
+                x++;
+                continue;
+            }
+            start = x;
+            while (x < n && src[x] != 0) x++;
+            copy_opaque(dst + start, src + start, x - start);
+        }
+        return;
+    }
+    while (x + 4 <= n) {
+        uint8_t c0 = src[x];
+        uint8_t c1 = src[x + 1];
+        uint8_t c2 = src[x + 2];
+        uint8_t c3 = src[x + 3];
+        if (c0) dst[x] = table[c0];
+        if (c1) dst[x + 1] = table[c1];
+        if (c2) dst[x + 2] = table[c2];
+        if (c3) dst[x + 3] = table[c3];
+        x += 4;
+    }
+    while (x < n) {
+        uint8_t c = src[x];
+        if (c) dst[x] = table[c];
+        x++;
     }
 }
 
@@ -166,16 +241,26 @@ static void blit(uint8_t *pix, int pitch, const HVAnim *anim, int frame,
     if (frame < 0) frame = 0;
     if (frame >= anim->frames) frame %= anim->frames;
     src = anim->pix + (frame * fw * fh);
-    for (y = 0; y < fh; y++) {
-        int sy = dy + y;
-        int x_start = 0;
-        int x_end = fw;
-        if (sy < y0 || sy >= y1) continue;
-        if (dx < x0) x_start = x0 - dx;
-        if (dx + fw > x1) x_end = x1 - dx;
-        if (x_start >= x_end) continue;
-        blit_span(pix + sy * pitch + dx + x_start, src + y * fw + x_start,
-                  x_end - x_start, owner);
+    y = 0;
+    if (dy < y0) y = y0 - dy;
+    if (y < 0) y = 0;
+    if (y >= fh || dy + y >= y1) return;
+    {
+        uint8_t *dst_row = pix + (dy + y) * pitch + dx;
+        const uint8_t *src_row = src + y * fw;
+        for (; y < fh; y++) {
+            int sy = dy + y;
+            int x_start = 0;
+            int x_end = fw;
+            if (sy >= y1) break;
+            if (dx < x0) x_start = x0 - dx;
+            if (dx + fw > x1) x_end = x1 - dx;
+            if (x_start < x_end)
+                blit_span(dst_row + x_start, src_row + x_start,
+                          x_end - x_start, owner);
+            dst_row += pitch;
+            src_row += fw;
+        }
     }
 }
 
@@ -241,6 +326,34 @@ static int mini_color(int kind)
 
 static int frame_w(void) { return hv_ui.frame_w; }
 static int frame_h(void) { return hv_ui.frame_h; }
+
+/* Actor blits clip to this rectangle. The full view is the default;
+   a dirty-rect pass narrows it so a building is not repainted whole
+   when a unit walks across one corner. */
+static int g_clip_x0, g_clip_y0, g_clip_x1, g_clip_y1;
+
+static void set_clip(int x0, int y0, int x1, int y1)
+{
+    g_clip_x0 = x0;
+    g_clip_y0 = y0;
+    g_clip_x1 = x1;
+    g_clip_y1 = y1;
+}
+
+static void clip_view(void)
+{
+    set_clip(hv_ui.view_x, hv_ui.view_y,
+             hv_ui.view_x + hv_ui.view_w, hv_ui.view_y + hv_ui.view_h);
+}
+
+static void clip_bounds(int *x0, int *y0, int *x1, int *y1)
+{
+    if (g_clip_x1 <= g_clip_x0 || g_clip_y1 <= g_clip_y0) clip_view();
+    *x0 = g_clip_x0;
+    *y0 = g_clip_y0;
+    *x1 = g_clip_x1;
+    *y1 = g_clip_y1;
+}
 
 static int draw_char(uint8_t *pix, int pitch, int x, int y, int ch, int col)
 {
@@ -356,10 +469,8 @@ static int actor_key(const HVActor *a)
 static void draw_proc(uint8_t *pix, int pitch, const HVWorld *w, const HVActor *a,
                       int cx, int cy)
 {
-    int x0 = hv_ui.view_x;
-    int y0 = hv_ui.view_y;
-    int x1 = x0 + hv_ui.view_w;
-    int y1 = y0 + hv_ui.view_h;
+    int x0, y0, x1, y1;
+    clip_bounds(&x0, &y0, &x1, &y1);
     int body = a->owner == HV_OWNER_SC ? COL_RED : COL_YI;
     if (a->type == HV_TYPE_TURRET) {
         fill_rect(pix, pitch, cx - 8, cy - 8, 16, 16, COL_SHADOW, x0, y0, x1, y1);
@@ -376,14 +487,13 @@ static void draw_proc(uint8_t *pix, int pitch, const HVWorld *w, const HVActor *
 static void draw_one_actor(uint8_t *pix, int pitch, const HVWorld *w, const HVActor *a)
 {
     const HVAnim *anim = actor_anim(a->type);
-    int x0 = hv_ui.view_x;
-    int y0 = hv_ui.view_y;
-    int x1 = x0 + hv_ui.view_w;
-    int y1 = y0 + hv_ui.view_h;
-    int cx = x0 + (int)(a->px >> 16) - w->cam_x;
-    int cy = y0 + (int)(a->py >> 16) - w->cam_y;
-    int frame = 0;
-    int dx, dy;
+    int x0, y0, x1, y1, cx, cy, frame, dx, dy;
+    /* The clip is only a scissor. Positions stay in view space, or a
+       dirty rectangle would slide every sprite to its own corner. */
+    clip_bounds(&x0, &y0, &x1, &y1);
+    cx = hv_ui.view_x + (int)(a->px >> 16) - w->cam_x;
+    cy = hv_ui.view_y + (int)(a->py >> 16) - w->cam_y;
+    frame = 0;
     if (!anim) {
         draw_proc(pix, pitch, w, a, cx, cy);
         return;
@@ -399,10 +509,8 @@ static void draw_one_actor(uint8_t *pix, int pitch, const HVWorld *w, const HVAc
 static void draw_bracket(uint8_t *pix, int pitch, int x, int y, int w, int h, int c)
 {
     int arm = 6;
-    int x0 = hv_ui.view_x;
-    int y0 = hv_ui.view_y;
-    int x1 = x0 + hv_ui.view_w;
-    int y1 = y0 + hv_ui.view_h;
+    int x0, y0, x1, y1;
+    clip_bounds(&x0, &y0, &x1, &y1);
     if (arm > w) arm = w;
     if (arm > h) arm = h;
     fill_rect(pix, pitch, x, y, arm, 1, c, x0, y0, x1, y1);
@@ -418,21 +526,23 @@ static void draw_bracket(uint8_t *pix, int pitch, int x, int y, int w, int h, in
 static void draw_bars(uint8_t *pix, int pitch, const HVWorld *w)
 {
     int i;
-    int x0 = hv_ui.view_x;
-    int y0 = hv_ui.view_y;
-    int x1 = x0 + hv_ui.view_w;
-    int y1 = y0 + hv_ui.view_h;
+    int x0, y0, x1, y1;
+    clip_bounds(&x0, &y0, &x1, &y1);
     for (i = 0; i < w->actor_count; i++) {
         const HVActor *a = &w->actors[i];
         int cx, cy, bw, bh, bx, by, inner, fill, col, pct;
         if (a->kind != HV_KIND_UNIT && !a->selected) continue;
-        cx = x0 + (int)(a->px >> 16) - w->cam_x;
-        cy = y0 + (int)(a->py >> 16) - w->cam_y;
+        cx = hv_ui.view_x + (int)(a->px >> 16) - w->cam_x;
+        cy = hv_ui.view_y + (int)(a->py >> 16) - w->cam_y;
         bw = a->kind == HV_KIND_BLDG ? (int)a->foot_w * HV_TILE : 24;
         bh = a->kind == HV_KIND_BLDG ? (int)a->foot_h * HV_TILE : 22;
         bx = cx - bw / 2;
         by = cy - bh / 2;
-        if (bx > x1 || by > y1 || bx + bw < x0 || by + bh < y0) continue;
+        /* Bracket and HP bar extend past the body. Skipping on the body
+           alone lets a later rectangle repaint the bar over a selection
+           mark that an earlier rectangle already drew. */
+        if (bx - 2 >= x1 || by - 6 >= y1 || bx + bw + 2 <= x0 || by + bh + 2 <= y0)
+            continue;
         if (a->selected)
             draw_bracket(pix, pitch, bx - 2, by - 2, bw + 4, bh + 4, COL_YELLOW);
         if (a->hp_max <= 0) continue;
@@ -453,10 +563,8 @@ static void draw_bars(uint8_t *pix, int pitch, const HVWorld *w)
 static void draw_marquee(uint8_t *pix, int pitch, const HVWorld *w)
 {
     int x0, y0, x1, y1, t, x, y;
-    int vx0 = hv_ui.view_x;
-    int vy0 = hv_ui.view_y;
-    int vx1 = vx0 + hv_ui.view_w;
-    int vy1 = vy0 + hv_ui.view_h;
+    int vx0, vy0, vx1, vy1;
+    clip_bounds(&vx0, &vy0, &vx1, &vy1);
     if (!w->marquee || w->drag != HV_DRAG_VIEW) return;
     x0 = w->drag_x0;
     y0 = w->drag_y0;
@@ -485,7 +593,7 @@ static void draw_marquee(uint8_t *pix, int pitch, const HVWorld *w)
 
 static int g_order[HV_MAX_ACTORS];
 
-static void draw_all_actors(uint8_t *pix, int pitch, const HVWorld *w)
+static void sort_actors(const HVWorld *w)
 {
     int n = w->actor_count;
     int i, j;
@@ -501,56 +609,209 @@ static void draw_all_actors(uint8_t *pix, int pitch, const HVWorld *w)
         }
         g_order[j] = key;
     }
+}
+
+static void draw_all_actors(uint8_t *pix, int pitch, const HVWorld *w)
+{
+    int n = w->actor_count;
+    int i;
+    if (n > HV_MAX_ACTORS) n = HV_MAX_ACTORS;
+    clip_view();
+    sort_actors(w);
     for (i = 0; i < n; i++)
         draw_one_actor(pix, pitch, w, &w->actors[g_order[i]]);
     draw_bars(pix, pitch, w);
     draw_marquee(pix, pitch, w);
 }
 
-static void draw_minimap(uint8_t *pix, int pitch, const HVWorld *w)
+/* Terrain and ore, without actor dots or the camera rectangle.
+   Rebuilt when the deposit overlay changes, not when a unit moves. */
+static uint8_t *g_mini;
+static int g_mini_sz;
+static int g_mini_ore;
+
+typedef struct HVDot {
+    int x, y, w, h;
+    int on;
+} HVDot;
+
+static HVDot g_dot[HV_MAX_ACTORS];
+static int g_dot_n;
+static int g_camr_x, g_camr_y, g_camr_w, g_camr_h, g_camr_on;
+
+static int mini_cell(const HVWorld *w, int tx, int ty)
 {
-    int tx, ty, i;
-    int mx, my, mw, mh;
-    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    int c = mini_color(hv_map_kind_at(&w->map, tx, ty));
+    int res = hv_map_res_at(&w->map, tx, ty);
+    if (res == HV_RES_GOLD) return COL_GOLD;
+    if (res == HV_RES_IRON) return COL_IRON;
+    return c;
+}
+
+static void mini_stamp(uint8_t *dst, int pitch, int x, int y, int w, int h, int c)
+{
+    int row, col;
+    if (w <= 0 || h <= 0) return;
+    for (row = 0; row < h; row++) {
+        uint8_t *p = dst + (y + row) * pitch + x;
+        for (col = 0; col < w; col++) p[col] = (uint8_t)c;
+    }
+}
+
+static void mini_rebuild(const HVWorld *w)
+{
+    int tx, ty;
     int scale = hv_ui.mini_scale;
-    fill_rect(pix, pitch, hv_ui.mini_x - 1, hv_ui.mini_y - 1,
-              hv_ui.mini_size + 2, hv_ui.mini_size + 2, COL_BLACK, x0, y0, x1, y1);
+    int sz = hv_ui.mini_size;
     for (ty = 0; ty < HV_MAP_H; ty++) {
-        for (tx = 0; tx < HV_MAP_W; tx++) {
-            int c = mini_color(hv_map_kind_at(&w->map, tx, ty));
-            int res = hv_map_res_at(&w->map, tx, ty);
-            if (res == HV_RES_GOLD) c = COL_GOLD;
-            else if (res == HV_RES_IRON) c = COL_IRON;
-            fill_rect(pix, pitch, hv_ui.mini_x + tx * scale, hv_ui.mini_y + ty * scale,
-                      scale, scale, c, x0, y0, x1, y1);
-        }
+        for (tx = 0; tx < HV_MAP_W; tx++)
+            mini_stamp(g_mini, sz, tx * scale, ty * scale, scale, scale,
+                       mini_cell(w, tx, ty));
     }
-    for (i = 0; i < w->actor_count; i++) {
-        const HVActor *a = &w->actors[i];
-        int c = a->owner == HV_OWNER_SC ? COL_RED : COL_YI;
-        int ax = hv_ui.mini_x + (int)a->tile_x * scale;
-        int ay = hv_ui.mini_y + (int)a->tile_y * scale;
-        int aw = (int)a->foot_w * scale;
-        int ah = (int)a->foot_h * scale;
-        if (a->kind == HV_KIND_UNIT) {
-            ax = hv_ui.mini_x + ((int)(a->px >> 16) * scale) / HV_TILE;
-            ay = hv_ui.mini_y + ((int)(a->py >> 16) * scale) / HV_TILE;
-            aw = 2;
-            ah = 2;
-        }
-        fill_rect(pix, pitch, ax, ay, aw, ah, c, x0, y0, x1, y1);
+}
+
+static void mini_patch_ore(const HVWorld *w)
+{
+    int scale = hv_ui.mini_scale;
+    int tx = w->ore_tx;
+    int ty = w->ore_ty;
+    if (!hv_map_in(tx, ty)) return;
+    mini_stamp(g_mini, hv_ui.mini_size, tx * scale, ty * scale, scale, scale,
+               mini_cell(w, tx, ty));
+}
+
+static int mini_ensure(const HVWorld *w)
+{
+    int sz = hv_ui.mini_size;
+    if (sz < 1) return 0;
+    if (!g_mini || g_mini_sz != sz) {
+        free(g_mini);
+        g_mini = (uint8_t *)malloc((size_t)sz * (size_t)sz);
+        g_mini_sz = g_mini ? sz : 0;
+        g_mini_ore = -1;
+        if (!g_mini) return 0;
     }
-    mx = hv_ui.mini_x + w->cam_x * scale / HV_TILE;
-    my = hv_ui.mini_y + w->cam_y * scale / HV_TILE;
-    mw = hv_ui.view_w * scale / HV_TILE;
-    mh = hv_ui.view_h * scale / HV_TILE;
+    if (g_mini_ore < 0 || (w->ore_seq != g_mini_ore && w->ore_seq != g_mini_ore + 1))
+        mini_rebuild(w);
+    else if (w->ore_seq != g_mini_ore)
+        mini_patch_ore(w);
+    g_mini_ore = w->ore_seq;
+    return 1;
+}
+
+static void dot_of(const HVWorld *w, const HVActor *a, HVDot *d)
+{
+    int scale = hv_ui.mini_scale;
+    (void)w;
+    d->on = 1;
+    if (a->kind == HV_KIND_UNIT) {
+        d->x = hv_ui.mini_x + ((int)(a->px >> 16) * scale) / HV_TILE;
+        d->y = hv_ui.mini_y + ((int)(a->py >> 16) * scale) / HV_TILE;
+        d->w = 2;
+        d->h = 2;
+        return;
+    }
+    d->x = hv_ui.mini_x + (int)a->tile_x * scale;
+    d->y = hv_ui.mini_y + (int)a->tile_y * scale;
+    d->w = (int)a->foot_w * scale;
+    d->h = (int)a->foot_h * scale;
+}
+
+static void cam_rect(const HVWorld *w, int *x, int *y, int *rw, int *rh)
+{
+    int scale = hv_ui.mini_scale;
+    int mx = hv_ui.mini_x + w->cam_x * scale / HV_TILE;
+    int my = hv_ui.mini_y + w->cam_y * scale / HV_TILE;
+    int mw = hv_ui.view_w * scale / HV_TILE;
+    int mh = hv_ui.view_h * scale / HV_TILE;
     if (mw < 2) mw = 2;
     if (mh < 2) mh = 2;
     if (mx < hv_ui.mini_x) mx = hv_ui.mini_x;
     if (my < hv_ui.mini_y) my = hv_ui.mini_y;
-    if (mx + mw > hv_ui.mini_x + hv_ui.mini_size) mw = hv_ui.mini_x + hv_ui.mini_size - mx;
-    if (my + mh > hv_ui.mini_y + hv_ui.mini_size) mh = hv_ui.mini_y + hv_ui.mini_size - my;
-    frame_rect(pix, pitch, mx, my, mw, mh, COL_WHITE, x0, y0, x1, y1);
+    if (mx + mw > hv_ui.mini_x + hv_ui.mini_size)
+        mw = hv_ui.mini_x + hv_ui.mini_size - mx;
+    if (my + mh > hv_ui.mini_y + hv_ui.mini_size)
+        mh = hv_ui.mini_y + hv_ui.mini_size - my;
+    *x = mx;
+    *y = my;
+    *rw = mw;
+    *rh = mh;
+}
+
+static void mini_blit_clean(uint8_t *pix, int pitch)
+{
+    int y;
+    int sz = hv_ui.mini_size;
+    for (y = 0; y < sz; y++)
+        memcpy(pix + (hv_ui.mini_y + y) * pitch + hv_ui.mini_x,
+               g_mini + y * sz, (size_t)sz);
+}
+
+static void mini_restore(uint8_t *pix, int pitch, int x, int y, int w, int h)
+{
+    int row;
+    int x0 = x;
+    int y0 = y;
+    int x1 = x + w;
+    int y1 = y + h;
+    int mx0 = hv_ui.mini_x;
+    int my0 = hv_ui.mini_y;
+    int mx1 = mx0 + hv_ui.mini_size;
+    int my1 = my0 + hv_ui.mini_size;
+    if (!g_mini) return;
+    if (x0 < mx0) x0 = mx0;
+    if (y0 < my0) y0 = my0;
+    if (x1 > mx1) x1 = mx1;
+    if (y1 > my1) y1 = my1;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (row = y0; row < y1; row++)
+        memcpy(pix + row * pitch + x0,
+               g_mini + (row - my0) * hv_ui.mini_size + (x0 - mx0),
+               (size_t)(x1 - x0));
+}
+
+static void paint_dots(uint8_t *pix, int pitch, const HVWorld *w)
+{
+    int i;
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    int n = w->actor_count;
+    if (n > HV_MAX_ACTORS) n = HV_MAX_ACTORS;
+    for (i = 0; i < n; i++) {
+        HVDot d;
+        int c = w->actors[i].owner == HV_OWNER_SC ? COL_RED : COL_YI;
+        dot_of(w, &w->actors[i], &d);
+        fill_rect(pix, pitch, d.x, d.y, d.w, d.h, c, x0, y0, x1, y1);
+    }
+}
+
+static void paint_cam(uint8_t *pix, int pitch, const HVWorld *w)
+{
+    int x, y, wdt, h;
+    cam_rect(w, &x, &y, &wdt, &h);
+    frame_rect(pix, pitch, x, y, wdt, h, COL_WHITE, 0, 0, frame_w(), frame_h());
+}
+
+static void remember_mini(const HVWorld *w)
+{
+    int i, n = w->actor_count;
+    if (n > HV_MAX_ACTORS) n = HV_MAX_ACTORS;
+    for (i = 0; i < n; i++) dot_of(w, &w->actors[i], &g_dot[i]);
+    for (; i < g_dot_n; i++) g_dot[i].on = 0;
+    g_dot_n = n;
+    cam_rect(w, &g_camr_x, &g_camr_y, &g_camr_w, &g_camr_h);
+    g_camr_on = 1;
+}
+
+static void draw_minimap(uint8_t *pix, int pitch, const HVWorld *w)
+{
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    fill_rect(pix, pitch, hv_ui.mini_x - 1, hv_ui.mini_y - 1,
+              hv_ui.mini_size + 2, hv_ui.mini_size + 2, COL_BLACK, x0, y0, x1, y1);
+    if (!mini_ensure(w)) return;
+    mini_blit_clean(pix, pitch);
+    paint_dots(pix, pitch, w);
+    paint_cam(pix, pitch, w);
+    remember_mini(w);
 }
 
 static void draw_tab(uint8_t *pix, int pitch, int x, int y, int w, int h,
@@ -618,37 +879,178 @@ static void draw_items(uint8_t *pix, int pitch, const HVWorld *w)
     }
 }
 
+/* The active queue's 2px bar. Progress ticks every sim step, so this
+   is the only sidebar paint on those frames. */
+static int paint_queue_bar(uint8_t *pix, int pitch, const HVWorld *w,
+                           int *ox, int *oy, int *ow, int *oh)
+{
+    int n = hv_prod_tab_count(w->tab);
+    int i;
+    const HVQueue *q = &w->queue[w->tab];
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    *ox = *oy = *ow = *oh = 0;
+    if (q->n <= 0 || q->total <= 0) return 0;
+    for (i = 0; i < n; i++) {
+        int rx, ry, rw, rh, bar;
+        if (hv_prod_type(w->tab, i) != q->type[0]) continue;
+        hv_ui_item_rect(i, n, &rx, &ry, &rw, &rh);
+        bar = (rw - 4) * q->progress / q->total;
+        if (bar < 0) bar = 0;
+        if (bar > rw - 4) bar = rw - 4;
+        fill_rect(pix, pitch, rx + 2, ry + rh - 3, rw - 4, 2, COL_SHADOW,
+                  x0, y0, x1, y1);
+        fill_rect(pix, pitch, rx + 2, ry + rh - 3, bar, 2, COL_GREEN,
+                  x0, y0, x1, y1);
+        *ox = rx + 2;
+        *oy = ry + rh - 3;
+        *ow = rw - 4;
+        *oh = 2;
+        return 1;
+    }
+    return 0;
+}
+
+/* Fixed columns so a changing tick repaints five digits, not the
+   whole 640-wide strip. Width is 6px per glyph. */
+enum {
+    SF_CRED = 0,
+    SF_POUT,
+    SF_PUSE,
+    SF_SEL,
+    SF_TICK,
+    SF_MOVE,
+    SF_FPS,
+    SF_COUNT
+};
+
+static const int k_sf_x[SF_COUNT] = {94, 154, 178, 226, 256, 304, 322};
+static const int k_sf_digits[SF_COUNT] = {5, 3, 3, 2, 5, 2, 3};
+static int g_sf[SF_COUNT];
+static int g_sf_ok;
+static int g_sf_low;
+
+static HVDiag g_diag;
+static int g_diag_gen;
+static int g_diag_drawn;
+
+void hv_frame_set_diag(const HVDiag *diag)
+{
+    if (!diag) {
+        g_diag_gen = 0;
+        return;
+    }
+    g_diag = *diag;
+    g_diag_gen++;
+}
+
+static int status_value(const HVWorld *w, int fps, int field)
+{
+    switch (field) {
+    case SF_CRED: return w->credits;
+    case SF_POUT: return w->power_out;
+    case SF_PUSE: return w->power_use;
+    case SF_SEL: return hv_world_selected_count(w);
+    case SF_TICK: return w->tick;
+    case SF_MOVE: return hv_world_move_count(w);
+    default:
+        if (fps < 0) fps = 0;
+        if (fps > 999) fps = 999;
+        return fps;
+    }
+}
+
+static int status_color(const HVWorld *w, int field)
+{
+    if (field == SF_CRED) return COL_YELLOW;
+    if (field == SF_POUT || field == SF_PUSE)
+        return w->power_out >= w->power_use ? COL_GREEN : COL_RED;
+    return COL_WHITE;
+}
+
+static void paint_digits(uint8_t *pix, int pitch, int x, int y, int n, int digits, int col)
+{
+    char buf[8];
+    int i, lead = 1;
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    if (digits < 1) return;
+    if (digits > 7) digits = 7;
+    if (n < 0) n = 0;
+    for (i = digits - 1; i >= 0; i--) {
+        buf[i] = (char)('0' + (n % 10));
+        n /= 10;
+    }
+    fill_rect(pix, pitch, x, y, digits * 6, 7, COL_STATUS, x0, y0, x1, y1);
+    for (i = 0; i < digits; i++) {
+        if (lead && buf[i] == '0' && i + 1 < digits) {
+            x += 6;
+            continue;
+        }
+        lead = 0;
+        x = draw_char(pix, pitch, x, y, buf[i], col);
+    }
+}
+
+static void paint_diag(uint8_t *pix, int pitch)
+{
+    int x = 400;
+    int y = 6;
+    int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
+    char mark;
+    fill_rect(pix, pitch, 396, 4, frame_w() - 398, 12, COL_STATUS, x0, y0, x1, y1);
+    if (g_diag_gen == 0) return;
+    x = draw_char(pix, pitch, x, y, 'F', COL_WHITE);
+    x = draw_int(pix, pitch, x, y, g_diag.frames, COL_WHITE);
+    x += 4;
+    x = draw_char(pix, pitch, x, y, 'C', COL_WHITE);
+    x = draw_int(pix, pitch, x, y, g_diag.copies, COL_WHITE);
+    x += 4;
+    x = draw_char(pix, pitch, x, y, 'P', COL_WHITE);
+    x = draw_int(pix, pitch, x, y, g_diag.pixels, COL_WHITE);
+    x += 4;
+    x = draw_char(pix, pitch, x, y, 'D', COL_WHITE);
+    x = draw_int(pix, pitch, x, y, g_diag.draw_ticks, COL_WHITE);
+    x += 4;
+    x = draw_char(pix, pitch, x, y, 'B', COL_WHITE);
+    x = draw_int(pix, pitch, x, y, g_diag.copy_ticks, COL_WHITE);
+    x += 4;
+    x = draw_char(pix, pitch, x, y, 'W', COL_WHITE);
+    x = draw_int(pix, pitch, x, y, g_diag.wait_ticks, COL_WHITE);
+    x += 4;
+    x = draw_int(pix, pitch, x, y, g_diag.depth_src, COL_WHITE);
+    mark = (g_diag.seed_match && g_diag.depth_src == g_diag.depth_dst) ? '=' : '!';
+    x = draw_char(pix, pitch, x, y, mark, COL_WHITE);
+    draw_int(pix, pitch, x, y, g_diag.depth_dst, COL_WHITE);
+}
+
+static void remember_status(const HVWorld *w, int fps)
+{
+    int i;
+    for (i = 0; i < SF_COUNT; i++) g_sf[i] = status_value(w, fps, i);
+    g_sf_low = w->power_use > w->power_out;
+    g_sf_ok = 1;
+    g_diag_drawn = g_diag_gen;
+}
+
 static void draw_status(uint8_t *pix, int pitch, const HVWorld *w, int fps)
 {
-    int x, pcol;
+    int i;
     int x0 = 0, y0 = 0, x1 = frame_w(), y1 = frame_h();
     fill_rect(pix, pitch, 0, 0, frame_w(), hv_ui.status_h, COL_STATUS, x0, y0, x1, y1);
     fill_rect(pix, pitch, 0, hv_ui.status_h - 1, frame_w(), 1, COL_BLACK, x0, y0, x1, y1);
-    x = 4;
-    x = draw_text(pix, pitch, x, 6, "OPENHV", COL_WHITE);
-    x += 6;
-    x = draw_text(pix, pitch, x, 6, "YURUKI", COL_YI);
-    x += 6;
-    x = draw_char(pix, pitch, x, 6, '$', COL_YELLOW);
-    x = draw_int(pix, pitch, x, 6, w->credits, COL_YELLOW);
-    x += 6;
-    x = draw_text(pix, pitch, x, 6, "PWR ", COL_WHITE);
-    pcol = w->power_out >= w->power_use ? COL_GREEN : COL_RED;
-    x = draw_int(pix, pitch, x, 6, w->power_out, pcol);
-    x = draw_char(pix, pitch, x, 6, '/', COL_WHITE);
-    x = draw_int(pix, pitch, x, 6, w->power_use, pcol);
-    x += 6;
-    x = draw_text(pix, pitch, x, 6, "SEL ", COL_WHITE);
-    x = draw_int(pix, pitch, x, 6, hv_world_selected_count(w), COL_WHITE);
-    x += 6;
-    x = draw_text(pix, pitch, x, 6, "T ", COL_WHITE);
-    x = draw_int(pix, pitch, x, 6, w->tick, COL_WHITE);
-    x += 6;
-    x = draw_text(pix, pitch, x, 6, "M ", COL_WHITE);
-    x = draw_int(pix, pitch, x, 6, hv_world_move_count(w), COL_WHITE);
-    x += 6;
-    x = draw_int(pix, pitch, x, 6, fps, COL_WHITE);
-    draw_text(pix, pitch, x, 6, " FPS", COL_WHITE);
+    draw_text(pix, pitch, 4, 6, "OPENHV", COL_WHITE);
+    draw_text(pix, pitch, 46, 6, "YURUKI", COL_YI);
+    draw_char(pix, pitch, 88, 6, '$', COL_YELLOW);
+    draw_text(pix, pitch, 130, 6, "PWR ", COL_WHITE);
+    draw_char(pix, pitch, 172, 6, '/', COL_WHITE);
+    draw_text(pix, pitch, 202, 6, "SEL ", COL_WHITE);
+    draw_text(pix, pitch, 244, 6, "T ", COL_WHITE);
+    draw_text(pix, pitch, 292, 6, "M ", COL_WHITE);
+    draw_text(pix, pitch, 340, 6, " FPS", COL_WHITE);
+    for (i = 0; i < SF_COUNT; i++)
+        paint_digits(pix, pitch, k_sf_x[i], 6, status_value(w, fps, i),
+                     k_sf_digits[i], status_color(w, i));
+    paint_diag(pix, pitch);
+    remember_status(w, fps);
 }
 
 static int text_room(int y, int limit)
@@ -764,7 +1166,8 @@ static int g_cam_x, g_cam_y;
 static int g_tick;
 static int g_phase;
 static int g_ore;
-static unsigned g_side_hash, g_mini_hash, g_stat_hash;
+static unsigned g_side_hash, g_prog_hash;
+static int g_cargo_vis;
 static const uint8_t *g_pix;
 static int g_vw, g_vh;
 
@@ -790,6 +1193,14 @@ void hv_frame_reset(void)
     g_pix = 0;
     g_snap_n = 0;
     g_mq = 0;
+    free(g_mini);
+    g_mini = 0;
+    g_mini_sz = 0;
+    g_mini_ore = -1;
+    g_dot_n = 0;
+    g_camr_on = 0;
+    g_sf_ok = 0;
+    g_cargo_vis = -1;
 }
 
 static int ensure_cache(void)
@@ -816,6 +1227,64 @@ static void build_cache(const HVWorld *w)
     paint_terrain(g_cache, g_cache_w, 0, 0, 0, 0, g_cache_w, g_cache_h, w);
 }
 
+static void paint_strip(const HVWorld *w, int x0, int y0, int x1, int y1)
+{
+    int tx0, ty0, tx1, ty1, tx, ty;
+    if (!g_cache || x0 >= x1 || y0 >= y1) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_cache_w) x1 = g_cache_w;
+    if (y1 > g_cache_h) y1 = g_cache_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    fill_rect(g_cache, g_cache_w, x0, y0, x1 - x0, y1 - y0, COL_BACK,
+              x0, y0, x1, y1);
+    tx0 = (w->cam_x + x0) / HV_TILE;
+    ty0 = (w->cam_y + y0) / HV_TILE;
+    tx1 = (w->cam_x + x1 + HV_TILE - 1) / HV_TILE;
+    ty1 = (w->cam_y + y1 + HV_TILE - 1) / HV_TILE;
+    if (tx0 < 0) tx0 = 0;
+    if (ty0 < 0) ty0 = 0;
+    if (tx1 > HV_MAP_W) tx1 = HV_MAP_W;
+    if (ty1 > HV_MAP_H) ty1 = HV_MAP_H;
+    for (ty = ty0; ty < ty1; ty++) {
+        for (tx = tx0; tx < tx1; tx++)
+            paint_tile(g_cache, g_cache_w, 0, 0, x0, y0, x1, y1, w, tx, ty);
+    }
+}
+
+/* new[y][x] shows the world pixel that used to sit at old[y+dy][x+dx]. */
+static int shift_cache(int dx, int dy)
+{
+    int vw, vh, y, y0, y1, step, copy_w, dest_x, src_x;
+    if (!g_cache) return 0;
+    vw = g_cache_w;
+    vh = g_cache_h;
+    if (dx <= -vw || dx >= vw || dy <= -vh || dy >= vh) return 0;
+    if (dx >= 0) {
+        dest_x = 0;
+        src_x = dx;
+        copy_w = vw - dx;
+    } else {
+        dest_x = -dx;
+        src_x = 0;
+        copy_w = vw + dx;
+    }
+    if (copy_w <= 0) return 0;
+    if (dy >= 0) {
+        y0 = vh - dy - 1;
+        y1 = -1;
+        step = -1;
+    } else {
+        y0 = -dy;
+        y1 = vh;
+        step = 1;
+    }
+    for (y = y0; y != y1; y += step)
+        memmove(g_cache + y * vw + dest_x,
+                g_cache + (y + dy) * vw + src_x, (size_t)copy_w);
+    return 1;
+}
+
 static void blit_cache(uint8_t *pix, int pitch)
 {
     int y;
@@ -829,6 +1298,29 @@ static void blit_cache(uint8_t *pix, int pitch)
 static int rects_hit(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
 {
     return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+}
+
+/* 0 status, 1 tactical view, 2 minimap, 3 the rest of the sidebar.
+   Merging across these spans the whole window. */
+static int region_of(int x, int y, int w, int h)
+{
+    int cx = x + (w > 1 ? w / 2 : 0);
+    int cy = y + (h > 1 ? h / 2 : 0);
+    if (cy < hv_ui.status_h) return 0;
+    if (cx >= hv_ui.mini_x && cx < hv_ui.mini_x + hv_ui.mini_size &&
+        cy >= hv_ui.mini_y && cy < hv_ui.mini_y + hv_ui.mini_size)
+        return 2;
+    if (cx >= hv_ui.side_x) return 3;
+    return 1;
+}
+
+static int union_waste(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
+{
+    int x1 = ax < bx ? ax : bx;
+    int y1 = ay < by ? ay : by;
+    int x2 = ax + aw > bx + bw ? ax + aw : bx + bw;
+    int y2 = ay + ah > by + bh ? ay + ah : by + bh;
+    return (x2 - x1) * (y2 - y1) - aw * ah - bw * bh;
 }
 
 static void push_rect(int *n, int *rx, int *ry, int *rw, int *rh, int maxn,
@@ -851,6 +1343,8 @@ static void push_rect(int *n, int *rx, int *ry, int *rw, int *rh, int maxn,
     if (y + h > bh) h = bh - y;
     if (w <= 0 || h <= 0) return;
     for (i = 0; i < *n; i++) {
+        if (region_of(rx[i], ry[i], rw[i], rh[i]) != region_of(x, y, w, h))
+            continue;
         if (!rects_hit(rx[i] - 1, ry[i] - 1, rw[i] + 2, rh[i] + 2, x, y, w, h))
             continue;
         if (x < rx[i]) {
@@ -873,31 +1367,31 @@ static void push_rect(int *n, int *rx, int *ry, int *rw, int *rh, int maxn,
         (*n)++;
         return;
     }
-    for (i = 1; i < *n; i++) {
-        int x2 = rx[i] + rw[i];
-        int y2 = ry[i] + rh[i];
-        if (rx[i] < rx[0]) {
-            rw[0] += rx[0] - rx[i];
-            rx[0] = rx[i];
+    /* Full list: grow the same-region rect that adds the least empty
+       space. Folding every rect into one bbox repaints the window. */
+    {
+        int best = 0x7fffffff;
+        int bi = 0;
+        int rr = region_of(x, y, w, h);
+        for (i = 0; i < *n; i++) {
+            int cost = union_waste(rx[i], ry[i], rw[i], rh[i], x, y, w, h);
+            if (region_of(rx[i], ry[i], rw[i], rh[i]) != rr) cost += 100000000;
+            if (cost < best) {
+                best = cost;
+                bi = i;
+            }
         }
-        if (ry[i] < ry[0]) {
-            rh[0] += ry[0] - ry[i];
-            ry[0] = ry[i];
+        if (x < rx[bi]) {
+            rw[bi] += rx[bi] - x;
+            rx[bi] = x;
         }
-        if (x2 > rx[0] + rw[0]) rw[0] = x2 - rx[0];
-        if (y2 > ry[0] + rh[0]) rh[0] = y2 - ry[0];
+        if (y < ry[bi]) {
+            rh[bi] += ry[bi] - y;
+            ry[bi] = y;
+        }
+        if (x + w > rx[bi] + rw[bi]) rw[bi] = x + w - rx[bi];
+        if (y + h > ry[bi] + rh[bi]) rh[bi] = y + h - ry[bi];
     }
-    if (x < rx[0]) {
-        rw[0] += rx[0] - x;
-        rx[0] = x;
-    }
-    if (y < ry[0]) {
-        rh[0] += ry[0] - y;
-        ry[0] = y;
-    }
-    if (x + w > rx[0] + rw[0]) rw[0] = x + w - rx[0];
-    if (y + h > ry[0] + rh[0]) rh[0] = y + h - ry[0];
-    *n = 1;
 }
 
 static void actor_bbox(const HVWorld *w, const HVActor *a, int *x, int *y, int *bw, int *bh)
@@ -909,14 +1403,27 @@ static void actor_bbox(const HVWorld *w, const HVActor *a, int *x, int *y, int *
     int ah = anim ? anim->h : 24;
     int fw = (int)a->foot_w * HV_TILE;
     int fh = (int)a->foot_h * HV_TILE;
+    int left, top, right, bottom;
+    int bx, by, boxw, boxh;
     if (aw < fw) aw = fw;
     if (ah < fh) ah = fh;
-    aw += 16;
-    ah += 20;
-    *x = cx - aw / 2;
-    *y = cy - ah / 2 - 8;
-    *bw = aw;
-    *bh = ah;
+    left = cx - aw / 2;
+    top = cy - ah / 2;
+    right = left + aw;
+    bottom = top + ah;
+    /* Selection corners and the HP bar, matching draw_bars. */
+    boxw = a->kind == HV_KIND_BLDG ? fw : 24;
+    boxh = a->kind == HV_KIND_BLDG ? fh : 22;
+    bx = cx - boxw / 2 - 2;
+    by = cy - boxh / 2 - 6;
+    if (bx < left) left = bx;
+    if (by < top) top = by;
+    if (bx + boxw + 4 > right) right = bx + boxw + 4;
+    if (by + boxh + 8 > bottom) bottom = by + boxh + 8;
+    *x = left;
+    *y = top;
+    *bw = right - left;
+    *bh = bottom - top;
 }
 
 static void marquee_box(const HVWorld *w, int *x, int *y, int *bw, int *bh, int *on)
@@ -946,19 +1453,6 @@ static unsigned mix(unsigned h, unsigned v)
     return h;
 }
 
-static unsigned hash_status(const HVWorld *w, int fps)
-{
-    unsigned h = 2166136261u;
-    h = mix(h, (unsigned)w->tick);
-    h = mix(h, (unsigned)fps);
-    h = mix(h, (unsigned)w->credits);
-    h = mix(h, (unsigned)w->power_out);
-    h = mix(h, (unsigned)w->power_use);
-    h = mix(h, (unsigned)hv_world_selected_count(w));
-    h = mix(h, (unsigned)hv_world_move_count(w));
-    return h;
-}
-
 static unsigned hash_side(const HVWorld *w)
 {
     unsigned h = 2166136261u;
@@ -978,28 +1472,20 @@ static unsigned hash_side(const HVWorld *w)
     for (t = 0; t < HV_TAB_COUNT; t++) {
         const HVQueue *q = &w->queue[t];
         h = mix(h, q->n);
-        h = mix(h, (unsigned)q->progress);
         h = mix(h, (unsigned)q->total);
         for (i = 0; i < q->n; i++) h = mix(h, q->type[i]);
     }
     return h;
 }
 
-static unsigned hash_mini(const HVWorld *w)
+static unsigned hash_prog(const HVWorld *w)
 {
     unsigned h = 2166136261u;
-    int i;
-    h = mix(h, (unsigned)w->cam_x);
-    h = mix(h, (unsigned)w->cam_y);
-    h = mix(h, (unsigned)w->ore_seq);
-    h = mix(h, (unsigned)hv_ui.view_w);
-    h = mix(h, (unsigned)hv_ui.view_h);
-    for (i = 0; i < w->actor_count; i++) {
-        const HVActor *a = &w->actors[i];
-        h = mix(h, (unsigned)(a->px >> 16));
-        h = mix(h, (unsigned)(a->py >> 16));
-        h = mix(h, a->owner);
-        h = mix(h, a->kind);
+    int t;
+    h = mix(h, (unsigned)w->tab);
+    for (t = 0; t < HV_TAB_COUNT; t++) {
+        h = mix(h, (unsigned)w->queue[t].progress);
+        h = mix(h, (unsigned)w->queue[t].total);
     }
     return h;
 }
@@ -1070,14 +1556,285 @@ static void refresh_tile(const HVWorld *w, int tx, int ty)
     (void)sy;
 }
 
+static int refresh_water(const HVWorld *w, int *x, int *y, int *wdt, int *hgt)
+{
+    int tx0, ty0, tx1, ty1, tx, ty, any = 0;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    tile_range(w, &tx0, &ty0, &tx1, &ty1);
+    for (ty = ty0; ty < ty1; ty++) {
+        for (tx = tx0; tx < tx1; tx++) {
+            int sx, sy;
+            if (hv_map_kind_at(&w->map, tx, ty) != HV_TILE_WATER) continue;
+            refresh_tile(w, tx, ty);
+            sx = hv_ui.view_x + tx * HV_TILE - w->cam_x;
+            sy = hv_ui.view_y + ty * HV_TILE - w->cam_y;
+            if (!any) {
+                x0 = sx;
+                y0 = sy;
+                x1 = sx + HV_TILE;
+                y1 = sy + HV_TILE;
+                any = 1;
+            } else {
+                if (sx < x0) x0 = sx;
+                if (sy < y0) y0 = sy;
+                if (sx + HV_TILE > x1) x1 = sx + HV_TILE;
+                if (sy + HV_TILE > y1) y1 = sy + HV_TILE;
+            }
+        }
+    }
+    if (!any) return 0;
+    *x = x0;
+    *y = y0;
+    *wdt = x1 - x0;
+    *hgt = y1 - y0;
+    return 1;
+}
+
+static int box_hit(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh)
+{
+    return aw > 0 && ah > 0 && bw > 0 && bh > 0 &&
+           ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+}
+
+static int clip_rect_to_view(int *x0, int *y0, int *x1, int *y1)
+{
+    int vx0 = hv_ui.view_x;
+    int vy0 = hv_ui.view_y;
+    int vx1 = vx0 + hv_ui.view_w;
+    int vy1 = vy0 + hv_ui.view_h;
+    if (*x0 < vx0) *x0 = vx0;
+    if (*y0 < vy0) *y0 = vy0;
+    if (*x1 > vx1) *x1 = vx1;
+    if (*y1 > vy1) *y1 = vy1;
+    return *x0 < *x1 && *y0 < *y1;
+}
+
+static void draw_actors_for_rects(uint8_t *pix, int pitch, const HVWorld *w,
+                                  const int *rx, const int *ry,
+                                  const int *rw, const int *rh, int nrect)
+{
+    int r, nact = w->actor_count;
+    if (nact > HV_MAX_ACTORS) nact = HV_MAX_ACTORS;
+    sort_actors(w);
+    /* Sprites first, then bars. A later rectangle must not paint a
+       sprite over a selection mark already drawn into the overlap. */
+    for (r = 0; r < nrect; r++) {
+        int i;
+        int x0 = rx[r];
+        int y0 = ry[r];
+        int x1 = x0 + rw[r];
+        int y1 = y0 + rh[r];
+        if (!clip_rect_to_view(&x0, &y0, &x1, &y1)) continue;
+        set_clip(x0, y0, x1, y1);
+        for (i = 0; i < nact; i++) {
+            int bx, by, bw, bh;
+            const HVActor *a = &w->actors[g_order[i]];
+            actor_bbox(w, a, &bx, &by, &bw, &bh);
+            if (!box_hit(bx, by, bw, bh, x0, y0, x1, y1)) continue;
+            draw_one_actor(pix, pitch, w, a);
+        }
+    }
+    for (r = 0; r < nrect; r++) {
+        int x0 = rx[r];
+        int y0 = ry[r];
+        int x1 = x0 + rw[r];
+        int y1 = y0 + rh[r];
+        if (!clip_rect_to_view(&x0, &y0, &x1, &y1)) continue;
+        set_clip(x0, y0, x1, y1);
+        draw_bars(pix, pitch, w);
+        draw_marquee(pix, pitch, w);
+    }
+    clip_view();
+}
+
+static int dots_moved(const HVWorld *w)
+{
+    int i, n = w->actor_count;
+    if (n > HV_MAX_ACTORS) n = HV_MAX_ACTORS;
+    if (n != g_dot_n) return 1;
+    for (i = 0; i < n; i++) {
+        HVDot d;
+        dot_of(w, &w->actors[i], &d);
+        if (!g_dot[i].on || d.x != g_dot[i].x || d.y != g_dot[i].y ||
+            d.w != g_dot[i].w || d.h != g_dot[i].h)
+            return 1;
+    }
+    return 0;
+}
+
+static int dot_same(const HVDot *a, const HVDot *b)
+{
+    return a->on && b->on && a->x == b->x && a->y == b->y &&
+           a->w == b->w && a->h == b->h;
+}
+
+/* Terrain stays in g_mini. Only a dot, ore cell, or camera rectangle
+   that actually moved is restored and marked dirty. Painting every
+   building footprint on each step was a CopyBits of the whole minimap
+   once the 24-slot list overflowed. */
+static void mini_sync(uint8_t *pix, int pitch, const HVWorld *w,
+                      int *n, int *rx, int *ry, int *rw, int *rh, int maxn)
+{
+    int i, actors, cam_moved, moved, ore_changed;
+    int nx, ny, nw, nh;
+    int ore_tx, ore_ty, scale;
+    HVDot nd;
+    if (!w) return;
+    ore_changed = g_mini && g_mini_ore >= 0 && w->ore_seq != g_mini_ore;
+    ore_tx = w->ore_tx;
+    ore_ty = w->ore_ty;
+    scale = hv_ui.mini_scale;
+    if (!mini_ensure(w)) return;
+    cam_rect(w, &nx, &ny, &nw, &nh);
+    cam_moved = !g_camr_on || nx != g_camr_x || ny != g_camr_y ||
+                nw != g_camr_w || nh != g_camr_h;
+    moved = dots_moved(w);
+    if (!moved && !cam_moved && !ore_changed) return;
+    if (ore_changed && hv_map_in(ore_tx, ore_ty)) {
+        int ox = hv_ui.mini_x + ore_tx * scale;
+        int oy = hv_ui.mini_y + ore_ty * scale;
+        mini_restore(pix, pitch, ox, oy, scale, scale);
+        push_rect(n, rx, ry, rw, rh, maxn, ox, oy, scale, scale);
+    }
+    actors = w->actor_count;
+    if (actors > HV_MAX_ACTORS) actors = HV_MAX_ACTORS;
+    for (i = 0; i < g_dot_n && i < HV_MAX_ACTORS; i++) {
+        int changed = i >= actors;
+        if (!g_dot[i].on) continue;
+        if (!changed) {
+            dot_of(w, &w->actors[i], &nd);
+            changed = !dot_same(&g_dot[i], &nd);
+        }
+        if (!changed) continue;
+        mini_restore(pix, pitch, g_dot[i].x, g_dot[i].y, g_dot[i].w, g_dot[i].h);
+        push_rect(n, rx, ry, rw, rh, maxn,
+                  g_dot[i].x, g_dot[i].y, g_dot[i].w, g_dot[i].h);
+    }
+    if (cam_moved && g_camr_on) {
+        mini_restore(pix, pitch, g_camr_x, g_camr_y, g_camr_w, g_camr_h);
+        push_rect(n, rx, ry, rw, rh, maxn, g_camr_x, g_camr_y, g_camr_w, g_camr_h);
+    }
+    paint_dots(pix, pitch, w);
+    paint_cam(pix, pitch, w);
+    for (i = 0; i < actors; i++) {
+        dot_of(w, &w->actors[i], &nd);
+        if (i < g_dot_n && dot_same(&g_dot[i], &nd)) continue;
+        push_rect(n, rx, ry, rw, rh, maxn, nd.x, nd.y, nd.w, nd.h);
+    }
+    if (cam_moved)
+        push_rect(n, rx, ry, rw, rh, maxn, nx, ny, nw, nh);
+    remember_mini(w);
+}
+
+static void patch_status(uint8_t *pix, int pitch, const HVWorld *w, int fps,
+                         int *n, int *rx, int *ry, int *rw, int *rh, int maxn)
+{
+    int i;
+    int low = w->power_use > w->power_out;
+    if (!g_sf_ok) {
+        draw_status(pix, pitch, w, fps);
+        push_rect(n, rx, ry, rw, rh, maxn, 0, 0, frame_w(), hv_ui.status_h);
+        return;
+    }
+    for (i = 0; i < SF_COUNT; i++) {
+        int v = status_value(w, fps, i);
+        int flip = (i == SF_POUT || i == SF_PUSE) && low != g_sf_low;
+        if (v == g_sf[i] && !flip) continue;
+        paint_digits(pix, pitch, k_sf_x[i], 6, v, k_sf_digits[i], status_color(w, i));
+        g_sf[i] = v;
+        push_rect(n, rx, ry, rw, rh, maxn, k_sf_x[i], 6, k_sf_digits[i] * 6, 7);
+    }
+    g_sf_low = low;
+    if (g_diag_gen != g_diag_drawn) {
+        paint_diag(pix, pitch);
+        g_diag_drawn = g_diag_gen;
+        push_rect(n, rx, ry, rw, rh, maxn, 396, 4, frame_w() - 398, 12);
+    }
+}
+
+static int panel_cap(int region)
+{
+    if (region == 0) return 2;
+    if (region == 1) return 4;
+    if (region == 2) return 3;
+    return 2;
+}
+
+static void drop_rect(int *n, int *rx, int *ry, int *rw, int *rh, int i)
+{
+    int last = *n - 1;
+    rx[i] = rx[last];
+    ry[i] = ry[last];
+    rw[i] = rw[last];
+    rh[i] = rh[last];
+    *n = last;
+}
+
+static void grow_rect(int *rx, int *ry, int *rw, int *rh, int dst, int src)
+{
+    int x1 = rx[dst];
+    int y1 = ry[dst];
+    int x2 = x1 + rw[dst];
+    int y2 = y1 + rh[dst];
+    if (rx[src] < x1) x1 = rx[src];
+    if (ry[src] < y1) y1 = ry[src];
+    if (rx[src] + rw[src] > x2) x2 = rx[src] + rw[src];
+    if (ry[src] + rh[src] > y2) y2 = ry[src] + rh[src];
+    rx[dst] = x1;
+    ry[dst] = y1;
+    rw[dst] = x2 - x1;
+    rh[dst] = y2 - y1;
+}
+
+/* Keep each panel to a handful of rectangles so CopyBits stays a few
+   traps, without unioning the status strip with the map. */
+static void tighten_rects(int *n, int *rx, int *ry, int *rw, int *rh, int maxn)
+{
+    int guard = 0;
+    if (maxn < 1) maxn = 1;
+    while (*n > 1 && guard++ < 80) {
+        int i, j, bi = -1, bj = -1;
+        int best = 0x7fffffff;
+        int over = 0;
+        int counts[4] = {0, 0, 0, 0};
+        for (i = 0; i < *n; i++) {
+            int r = region_of(rx[i], ry[i], rw[i], rh[i]);
+            if (r < 0 || r > 3) r = 1;
+            counts[r]++;
+            if (counts[r] > panel_cap(r)) over = 1;
+        }
+        if (*n <= maxn && !over) break;
+        for (i = 0; i < *n; i++) {
+            int ri = region_of(rx[i], ry[i], rw[i], rh[i]);
+            for (j = i + 1; j < *n; j++) {
+                int rj = region_of(rx[j], ry[j], rw[j], rh[j]);
+                int waste;
+                if (ri != rj) continue;
+                if (over && counts[ri] <= panel_cap(ri)) continue;
+                waste = union_waste(rx[i], ry[i], rw[i], rh[i],
+                                    rx[j], ry[j], rw[j], rh[j]);
+                if (waste < best) {
+                    best = waste;
+                    bi = i;
+                    bj = j;
+                }
+            }
+        }
+        if (bi < 0) break;
+        grow_rect(rx, ry, rw, rh, bi, bj);
+        drop_rect(n, rx, ry, rw, rh, bj);
+    }
+}
+
 int hv_frame(uint8_t *pix, int pitch, const HVWorld *w, int fps,
              int *rx, int *ry, int *rw, int *rh, int max_rects)
 {
     int n = 0;
     int full;
-    unsigned sh, mh, th;
+    unsigned sh, ph;
     if (!w || !pix || !rx || !ry || !rw || !rh || max_rects <= 0) return 0;
     if (pitch < hv_ui.frame_w) return 0;
+    clip_view();
 
     full = !g_ready || g_pix != pix || w->tick < g_tick ||
            g_vw != hv_ui.view_w || g_vh != hv_ui.view_h || !g_cache;
@@ -1093,111 +1850,133 @@ int hv_frame(uint8_t *pix, int pitch, const HVWorld *w, int fps,
         g_tick = w->tick;
         g_phase = w->tick >> 3;
         g_ore = w->ore_seq;
-        g_stat_hash = hash_status(w, fps);
         g_side_hash = hash_side(w);
-        g_mini_hash = hash_mini(w);
+        g_prog_hash = hash_prog(w);
+        g_cargo_vis = w->haul_cargo;
         save_snaps(w);
         push_rect(&n, rx, ry, rw, rh, max_rects, 0, 0, frame_w(), hv_ui.status_h);
         push_rect(&n, rx, ry, rw, rh, max_rects, hv_ui.view_x, hv_ui.view_y,
                   hv_ui.view_w, hv_ui.view_h);
         push_rect(&n, rx, ry, rw, rh, max_rects, hv_ui.side_x, hv_ui.side_y,
                   hv_ui.side_w, hv_ui.side_h);
+        tighten_rects(&n, rx, ry, rw, rh, max_rects);
         return n;
     }
 
     if (w->cam_x != g_cam_x || w->cam_y != g_cam_y) {
-        build_cache(w);
+        int dx = w->cam_x - g_cam_x;
+        int dy = w->cam_y - g_cam_y;
+        int phase = w->tick >> 3;
+        if (!shift_cache(dx, dy))
+            build_cache(w);
+        else {
+            if (dy > 0)
+                paint_strip(w, 0, g_cache_h - dy, g_cache_w, g_cache_h);
+            if (dy < 0)
+                paint_strip(w, 0, 0, g_cache_w, -dy);
+            if (dx > 0)
+                paint_strip(w, g_cache_w - dx, 0, g_cache_w, g_cache_h);
+            if (dx < 0)
+                paint_strip(w, 0, 0, -dx, g_cache_h);
+            if (phase != g_phase) {
+                int wx, wy, ww, wh;
+                refresh_water(w, &wx, &wy, &ww, &wh);
+            }
+            if (w->ore_seq != g_ore)
+                refresh_tile(w, w->ore_tx, w->ore_ty);
+        }
         blit_cache(pix, pitch);
         draw_all_actors(pix, pitch, w);
         push_rect(&n, rx, ry, rw, rh, max_rects, hv_ui.view_x, hv_ui.view_y,
                   hv_ui.view_w, hv_ui.view_h);
         g_cam_x = w->cam_x;
         g_cam_y = w->cam_y;
-        g_phase = w->tick >> 3;
+        g_phase = phase;
         g_ore = w->ore_seq;
     } else {
-        int vx[24], vy[24], vw[24], vh[24], vn = 0;
+        int vx[40], vy[40], vw[40], vh[40], vn = 0;
         int i, lim, phase, on, mx, my, mw, mh;
         phase = w->tick >> 3;
         if (phase != g_phase) {
-            int tx0, ty0, tx1, ty1, tx, ty;
-            tile_range(w, &tx0, &ty0, &tx1, &ty1);
-            for (ty = ty0; ty < ty1; ty++) {
-                for (tx = tx0; tx < tx1; tx++) {
-                    if (hv_map_kind_at(&w->map, tx, ty) != HV_TILE_WATER) continue;
-                    refresh_tile(w, tx, ty);
-                    push_rect(&vn, vx, vy, vw, vh, 24,
-                              hv_ui.view_x + tx * HV_TILE - w->cam_x,
-                              hv_ui.view_y + ty * HV_TILE - w->cam_y,
-                              HV_TILE, HV_TILE);
-                }
-            }
+            int wx, wy, ww, wh;
+            if (refresh_water(w, &wx, &wy, &ww, &wh))
+                push_rect(&vn, vx, vy, vw, vh, 40, wx, wy, ww, wh);
             g_phase = phase;
         }
         if (w->ore_seq != g_ore) {
             refresh_tile(w, w->ore_tx, w->ore_ty);
-            push_rect(&vn, vx, vy, vw, vh, 24,
+            push_rect(&vn, vx, vy, vw, vh, 40,
                       hv_ui.view_x + w->ore_tx * HV_TILE - w->cam_x,
                       hv_ui.view_y + w->ore_ty * HV_TILE - w->cam_y,
                       HV_TILE, HV_TILE);
             g_ore = w->ore_seq;
         }
+        if (w->haul_cargo != g_cargo_vis &&
+            w->haul_actor >= 0 && w->haul_actor < w->actor_count) {
+            int bx, by, bw, bh;
+            if (g_snap[w->haul_actor].alive)
+                push_rect(&vn, vx, vy, vw, vh, 40,
+                          g_snap[w->haul_actor].bx, g_snap[w->haul_actor].by,
+                          g_snap[w->haul_actor].bw, g_snap[w->haul_actor].bh);
+            actor_bbox(w, &w->actors[w->haul_actor], &bx, &by, &bw, &bh);
+            push_rect(&vn, vx, vy, vw, vh, 40, bx, by, bw, bh);
+        }
+        g_cargo_vis = w->haul_cargo;
         lim = w->actor_count > g_snap_n ? w->actor_count : g_snap_n;
         if (lim > HV_MAX_ACTORS) lim = HV_MAX_ACTORS;
         for (i = 0; i < lim; i++) {
             int alive = i < w->actor_count;
             if (!alive && !g_snap[i].alive) continue;
             if (!alive) {
-                push_rect(&vn, vx, vy, vw, vh, 24,
+                push_rect(&vn, vx, vy, vw, vh, 40,
                           g_snap[i].bx, g_snap[i].by, g_snap[i].bw, g_snap[i].bh);
                 continue;
             }
             if (snap_changed(&g_snap[i], &w->actors[i])) {
                 int bx, by, bw, bh;
                 if (g_snap[i].alive)
-                    push_rect(&vn, vx, vy, vw, vh, 24,
+                    push_rect(&vn, vx, vy, vw, vh, 40,
                               g_snap[i].bx, g_snap[i].by, g_snap[i].bw, g_snap[i].bh);
                 actor_bbox(w, &w->actors[i], &bx, &by, &bw, &bh);
-                push_rect(&vn, vx, vy, vw, vh, 24, bx, by, bw, bh);
+                push_rect(&vn, vx, vy, vw, vh, 40, bx, by, bw, bh);
             }
         }
         marquee_box(w, &mx, &my, &mw, &mh, &on);
         if (on != g_mq || (on && (mx != g_mqx || my != g_mqy || mw != g_mqw || mh != g_mqh))) {
             if (g_mq)
-                push_rect(&vn, vx, vy, vw, vh, 24, g_mqx, g_mqy, g_mqw, g_mqh);
+                push_rect(&vn, vx, vy, vw, vh, 40, g_mqx, g_mqy, g_mqw, g_mqh);
             if (on)
-                push_rect(&vn, vx, vy, vw, vh, 24, mx, my, mw, mh);
+                push_rect(&vn, vx, vy, vw, vh, 40, mx, my, mw, mh);
         }
         if (vn > 0) {
-            for (i = 0; i < vn; i++) {
+            for (i = 0; i < vn; i++)
                 restore_rect(pix, pitch, vx[i], vy[i], vw[i], vh[i]);
+            draw_actors_for_rects(pix, pitch, w, vx, vy, vw, vh, vn);
+            for (i = 0; i < vn; i++)
                 push_rect(&n, rx, ry, rw, rh, max_rects, vx[i], vy[i], vw[i], vh[i]);
-            }
-            draw_all_actors(pix, pitch, w);
         }
     }
 
-    th = hash_status(w, fps);
+    patch_status(pix, pitch, w, fps, &n, rx, ry, rw, rh, max_rects);
     sh = hash_side(w);
-    mh = hash_mini(w);
-    if (th != g_stat_hash) {
-        draw_status(pix, pitch, w, fps);
-        push_rect(&n, rx, ry, rw, rh, max_rects, 0, 0, frame_w(), hv_ui.status_h);
-        g_stat_hash = th;
-    }
+    ph = hash_prog(w);
     if (sh != g_side_hash) {
         draw_side(pix, pitch, w);
         push_rect(&n, rx, ry, rw, rh, max_rects, hv_ui.side_x, hv_ui.side_y,
                   hv_ui.side_w, hv_ui.side_h);
         g_side_hash = sh;
-        g_mini_hash = mh;
-    } else if (mh != g_mini_hash) {
-        draw_minimap(pix, pitch, w);
-        push_rect(&n, rx, ry, rw, rh, max_rects, hv_ui.mini_x - 1, hv_ui.mini_y - 1,
-                  hv_ui.mini_size + 2, hv_ui.mini_size + 2);
-        g_mini_hash = mh;
+        g_prog_hash = ph;
+    } else {
+        if (ph != g_prog_hash) {
+            int bx, by, bw, bh;
+            if (paint_queue_bar(pix, pitch, w, &bx, &by, &bw, &bh))
+                push_rect(&n, rx, ry, rw, rh, max_rects, bx, by, bw, bh);
+            g_prog_hash = ph;
+        }
+        mini_sync(pix, pitch, w, &n, rx, ry, rw, rh, max_rects);
     }
     g_tick = w->tick;
     save_snaps(w);
+    tighten_rects(&n, rx, ry, rw, rh, max_rects);
     return n;
 }

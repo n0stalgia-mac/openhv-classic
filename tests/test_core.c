@@ -511,6 +511,280 @@ static void test_frame(void)
     hv_frame_reset();
 }
 
+static char g_detail[192];
+
+static int band_area(const int *rx, const int *ry, const int *rw, const int *rh,
+                     int n, int bx, int by, int bw, int bh)
+{
+    int i, area = 0;
+    int bx1 = bx + bw;
+    int by1 = by + bh;
+    for (i = 0; i < n; i++) {
+        int x0 = rx[i] > bx ? rx[i] : bx;
+        int y0 = ry[i] > by ? ry[i] : by;
+        int x1 = rx[i] + rw[i];
+        int y1 = ry[i] + rh[i];
+        if (x1 > bx1) x1 = bx1;
+        if (y1 > by1) y1 = by1;
+        if (x0 < x1 && y0 < y1) area += (x1 - x0) * (y1 - y0);
+    }
+    return area;
+}
+
+static int full_side(const int *rw, const int *rh, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (rw[i] >= hv_ui.side_w && rh[i] >= hv_ui.side_h / 2) return 1;
+    }
+    return 0;
+}
+
+/* Report the first pixel that disagrees so a dirty-rect miss is locatable. */
+static void expect_match(const uint8_t *full, const uint8_t *inc, const char *what)
+{
+    int x, y;
+    if (memcmp(full, inc, (size_t)HV_SCREEN_W * (size_t)HV_SCREEN_H_FULL) == 0) {
+        g_pass++;
+        return;
+    }
+    for (y = 0; y < HV_SCREEN_H_FULL; y++) {
+        for (x = 0; x < HV_SCREEN_W; x++) {
+            if (full[y * HV_SCREEN_W + x] == inc[y * HV_SCREEN_W + x]) continue;
+            snprintf(g_detail, sizeof g_detail,
+                     "%s pixel %d,%d full %u inc %u", what, x, y,
+                     full[y * HV_SCREEN_W + x], inc[y * HV_SCREEN_W + x]);
+            expect(0, g_detail);
+            return;
+        }
+    }
+    expect(0, what);
+}
+
+static void test_keys(void)
+{
+    HVWorld w;
+    int i;
+
+    hv_ui_init(640, 460);
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_PLACE);
+    expect(w.place_type < 0, "place with nothing ready is a no-op");
+    expect(w.power_out == 240, "place no-op keeps starting power");
+
+    hv_world_key(&w, HV_KEY_QUEUE_GEN);
+    expect(w.credits == 7200, "Z deducts the generator cost");
+    expect(w.queue[HV_TAB_BLDG].n == 1, "Z queues one building");
+    expect(w.queue[HV_TAB_BLDG].type[0] == HV_TYPE_GEN, "Z queues a generator");
+    for (i = 0; i < 80 && w.place_type < 0; i++) hv_world_tick(&w);
+    expect(w.place_type == HV_TYPE_GEN, "generator is ready to place");
+    expect(i <= 60, "generator finishes inside its build time");
+    hv_world_key(&w, HV_KEY_PLACE);
+    expect(w.place_type < 0, "P places the generator");
+    expect(w.power_out == 360, "placed generator adds 120 power");
+
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_QUEUE_FACT);
+    expect(w.credits == 6500, "F deducts the factory cost");
+    expect(w.queue[HV_TAB_BLDG].n == 1 &&
+           w.queue[HV_TAB_BLDG].type[0] == HV_TYPE_FACTORY, "F queues a factory");
+
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_QUEUE_TURRET);
+    expect(w.credits == 6500, "T deducts the turret cost");
+    expect(w.queue[HV_TAB_DEF].n == 1 &&
+           w.queue[HV_TAB_DEF].type[0] == HV_TYPE_TURRET, "T queues a turret");
+
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_QUEUE_VEH);
+    expect(w.credits == 7500 - 1700, "V deducts the MBT cost");
+    expect(w.queue[HV_TAB_VEH].n == 1 &&
+           w.queue[HV_TAB_VEH].type[0] == HV_TYPE_MBT, "V queues an MBT");
+
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_QUEUE_INF);
+    expect(w.credits == 7300, "I deducts the rifle cost");
+    expect(w.queue[HV_TAB_INF].n == 1 &&
+           w.queue[HV_TAB_INF].type[0] == HV_TYPE_RIFLE, "I queues a rifle");
+
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_ALL);
+    expect(hv_world_selected_count(&w) == 9, "1 still selects the squad");
+    hv_world_key(&w, HV_KEY_GO);
+    {
+        int orders = 0;
+        for (i = 0; i < w.actor_count; i++) {
+            HVActor *a = &w.actors[i];
+            if (a->kind == HV_KIND_UNIT && a->owner == HV_OWNER_YI &&
+                a->type != HV_TYPE_HAULER && a->order == HV_ORDER_MOVE)
+                orders++;
+        }
+        expect(orders == 9, "G still orders the squad");
+    }
+}
+
+static void drain_gold(HVWorld *w)
+{
+    int x, y;
+    for (y = 0; y < HV_MAP_H; y++) {
+        for (x = 0; x < HV_MAP_W; x++) {
+            if (hv_map_res_at(&w->map, x, y) == HV_RES_GOLD)
+                hv_map_take_ore(&w->map, x, y, 100000, 0);
+        }
+    }
+}
+
+static void test_iron(void)
+{
+    HVWorld w;
+    int i, iron, credits, got = 0;
+    hv_world_init(&w);
+    drain_gold(&w);
+    iron = hv_map_ore_total(&w.map, HV_RES_IRON);
+    credits = w.credits;
+    expect(hv_map_ore_total(&w.map, HV_RES_GOLD) == 0, "gold field is empty");
+    expect(iron > 0, "iron field remains");
+    for (i = 0; i < 2500; i++) {
+        hv_world_tick(&w);
+        if (w.credits > credits && hv_map_ore_total(&w.map, HV_RES_IRON) < iron) {
+            got = i + 1;
+            break;
+        }
+    }
+    snprintf(g_detail, sizeof g_detail,
+             "hauler banks iron by tick 2500 (got %d credits %d iron %d)",
+             got, w.credits, hv_map_ore_total(&w.map, HV_RES_IRON));
+    expect(got > 0, g_detail);
+}
+
+static void test_frame_budget(void)
+{
+    HVWorld w;
+    uint8_t *full, *inc;
+    int rx[32], ry[32], rw[32], rh[32];
+    int i, n, frames = 0;
+    int view_sum = 0, stat_sum = 0, mini_sum = 0;
+    int view_max = 0, water_max = 0, base_phase_max = 0;
+    int bar_checked = 0;
+    long view_px;
+    size_t bytes = (size_t)HV_SCREEN_W * (size_t)HV_SCREEN_H_FULL;
+    HVDiag diag;
+
+    hv_ui_init(640, 460);
+    hv_frame_reset();
+    hv_frame_set_diag(0);
+    full = (uint8_t *)malloc(bytes);
+    inc = (uint8_t *)malloc(bytes);
+    expect(full && inc, "budget framebuffers");
+    if (!full || !inc) {
+        free(full);
+        free(inc);
+        return;
+    }
+    memset(full, 0xA5, bytes);
+    memset(inc, 0xA5, bytes);
+    hv_world_init(&w);
+    hv_world_key(&w, HV_KEY_ALL);
+    hv_world_key(&w, HV_KEY_GO);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0 && n <= 32, "opening frame fits 32 rects");
+    expect_match(full, inc, "opening frame");
+
+    hv_world_key(&w, HV_KEY_QUEUE_GEN);
+    for (i = 0; i < 40; i++) {
+        int va, sa, ma;
+        hv_world_tick(&w);
+        hv_world_tick(&w);
+        n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+        hv_render(&w, full, HV_SCREEN_W, 12);
+        snprintf(g_detail, sizeof g_detail, "play frame %d rects %d", i, n);
+        expect(n > 0 && n <= 32, g_detail);
+        snprintf(g_detail, sizeof g_detail, "play frame %d", i);
+        expect_match(full, inc, g_detail);
+        va = band_area(rx, ry, rw, rh, n, hv_ui.view_x, hv_ui.view_y,
+                       hv_ui.view_w, hv_ui.view_h);
+        sa = band_area(rx, ry, rw, rh, n, 0, 0, hv_ui.frame_w, hv_ui.status_h);
+        ma = band_area(rx, ry, rw, rh, n, hv_ui.mini_x, hv_ui.mini_y,
+                       hv_ui.mini_size, hv_ui.mini_size);
+        view_sum += va;
+        stat_sum += sa;
+        mini_sum += ma;
+        if (va > view_max) view_max = va;
+        frames++;
+        if ((w.tick >> 3) != ((w.tick - 2) >> 3) && va > base_phase_max)
+            base_phase_max = va;
+        /* Cargo has settled and the generator bar is the only sidebar
+           chrome that changes. A full sidebar blit would be 160x440. */
+        if (w.tick >= 16 && w.tick <= 40 && w.haul_cargo > 0 && !full_side(rw, rh, n))
+            bar_checked = 1;
+    }
+    view_px = (long)hv_ui.view_w * (long)hv_ui.view_h;
+    snprintf(g_detail, sizeof g_detail,
+             "mean view %d status %d mini %d max view %d phase %d full %ld",
+             frames ? view_sum / frames : -1,
+             frames ? stat_sum / frames : -1,
+             frames ? mini_sum / frames : -1,
+             view_max, base_phase_max, view_px);
+    printf("budget %s\n", g_detail);
+    expect(frames == 40, "forty play frames");
+    expect(view_sum / frames < 100000, g_detail);
+    expect(stat_sum / frames < 1500, g_detail);
+    expect(mini_sum / frames < 8000, g_detail);
+    expect(base_phase_max < 100000, "water off-camera does not fill the view");
+    expect(bar_checked, "queue progress does not redraw the sidebar");
+
+    memset(&diag, 0, sizeof diag);
+    diag.frames = 11;
+    diag.copies = 6;
+    diag.pixels = 900;
+    diag.draw_ticks = 20;
+    diag.copy_ticks = 4;
+    diag.wait_ticks = 8;
+    diag.depth_src = 8;
+    diag.depth_dst = 8;
+    diag.seed_match = 1;
+    hv_frame_set_diag(&diag);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect(n > 0, "diag dirties the status strip");
+    expect_match(full, inc, "diag counters");
+    diag.seed_match = 0;
+    hv_frame_set_diag(&diag);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect_match(full, inc, "seed mismatch mark");
+    hv_frame_set_diag(0);
+
+    hv_world_center_tile(&w, HV_LAKE_X, HV_LAKE_Y);
+    n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+    hv_render(&w, full, HV_SCREEN_W, 12);
+    expect_match(full, inc, "lake scroll");
+    water_max = 0;
+    for (i = 0; i < 16; i++) {
+        int va;
+        hv_world_tick(&w);
+        hv_world_tick(&w);
+        n = hv_frame(inc, HV_SCREEN_W, &w, 12, rx, ry, rw, rh, 32);
+        hv_render(&w, full, HV_SCREEN_W, 12);
+        snprintf(g_detail, sizeof g_detail, "lake frame %d", i);
+        expect_match(full, inc, g_detail);
+        expect(n <= 32, "lake frame rect cap");
+        va = band_area(rx, ry, rw, rh, n, hv_ui.view_x, hv_ui.view_y,
+                       hv_ui.view_w, hv_ui.view_h);
+        if (va > water_max) water_max = va;
+    }
+    snprintf(g_detail, sizeof g_detail, "lake view dirty max %d of %ld",
+             water_max, view_px);
+    printf("budget %s\n", g_detail);
+    expect(water_max < 100000, g_detail);
+
+    free(full);
+    free(inc);
+    hv_frame_reset();
+    hv_frame_set_diag(0);
+}
+
 int main(void)
 {
     hv_ui_init(640, 800);
@@ -523,6 +797,9 @@ int main(void)
     test_layout();
     test_render();
     test_frame();
+    test_keys();
+    test_iron();
+    test_frame_budget();
     if (g_fail) {
         fprintf(stderr, "%d failed, %d passed\n", g_fail, g_pass);
         return 1;

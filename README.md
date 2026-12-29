@@ -1,6 +1,6 @@
 # OpenHV Classic
 
-OpenHV Classic is a GPLv3 port of [OpenHV](https://github.com/OpenHV/OpenHV) to Classic Mac OS System 7 and later, for 68020+ Macintosh and PowerPC. Milestone 1 is a first playable skirmish view: an 8-bit map, scrolling, selection, and movement.
+OpenHV Classic is a GPLv3 port of [OpenHV](https://github.com/OpenHV/OpenHV) to Classic Mac OS System 7 and later, for 68020+ Macintosh and PowerPC. Milestone 1 is a first playable skirmish view: an 8-bit map, scrolling, selection, and movement. Milestone 2 adds harvesting, power, and the build queues.
 
 The game runs in 256 colours (8 bits per pixel) at 640×480. On a 640×480 display the menu bar is 20 pixels, so the window is a plain window tucked under the menu bar and the bottom of the frame is clipped only when the screen is too short to show all 480 rows. Pixels are not scaled. Arrow keys, the mouse, and the Orders menu behave the same on either window.
 
@@ -27,6 +27,25 @@ The game runs in 256 colours (8 bits per pixel) at 640×480. On a 640×480 displ
 | Q | Quit |
 
 The Orders menu and File → Quit issue the same commands. Command-Q quits as well.
+
+## Milestone 2
+
+- A hauler for the Yuruki miner loads gold, and iron once the gold is gone, and drops it at the base. Credits rise by the load.
+- Power starts at 240 produced / 120 used (base and generator produce, the factory consumes). Extra generators add 120. Turrets add 20 of use. When use exceeds production, queues advance on even ticks only.
+- BLDG, DEF, VEH, and INF queues deduct the cost up front and show a progress bar. A finished building must sit on free ground within 14 cells of a friendly building. A finished unit walks out of the factory.
+
+| Key | Action |
+| --- | --- |
+| Z | Queue a generator (300) |
+| F | Queue a factory (1000) |
+| T | Queue a turret (1000) |
+| V | Queue an MBT (1700) |
+| I | Queue a rifle (200) |
+| P | Place the finished building on the nearest valid pad by the base |
+
+Z, F, T, V, I, and P do not replace 1, Tab, G, H, E, Q, the arrows, or WASD.
+
+The right side of the status strip shows one sample a second: `F` frame calls, `C` CopyBits calls, `P` pixels copied, `D` draw ticks, `B` CopyBits ticks, `W` event-wait ticks, then the offscreen and window depths. `8=8` means both are 8-bit and the colour-table seeds match. `8!8` means CopyBits is still matching colours. The FPS number counts frames actually copied, not sim ticks.
 
 ## Build
 

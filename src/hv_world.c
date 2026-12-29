@@ -761,6 +761,34 @@ static void order_selected(HVWorld *w, int tx, int ty)
     }
 }
 
+/* Chebyshev ring around the base, nearest first. Keyboard placement
+   has no cursor, so the first pad can_place accepts wins. */
+static int place_near_base(HVWorld *w)
+{
+    int r, dx, dy;
+    int bx, by;
+    const HVActor *b;
+    if (!w || w->place_type < 0) return 0;
+    if (w->base_actor < 0 || w->base_actor >= w->actor_count) return 0;
+    b = &w->actors[w->base_actor];
+    bx = b->tile_x;
+    by = b->tile_y;
+    for (r = 0; r <= HV_BUILD_RANGE + 4; r++) {
+        for (dy = -r; dy <= r; dy++) {
+            for (dx = -r; dx <= r; dx++) {
+                int adx = dx < 0 ? -dx : dx;
+                int ady = dy < 0 ? -dy : dy;
+                if (adx != r && ady != r) continue;
+                if (!hv_world_can_place(w, w->place_type, bx + dx, by + dy))
+                    continue;
+                finish_place(w, bx + dx, by + dy);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void select_next(HVWorld *w)
 {
     int i, cur = -1, next = -1, first = -1;
@@ -801,6 +829,24 @@ void hv_world_key(HVWorld *w, int key)
         break;
     case HV_KEY_QUIT:
         w->quit = 1;
+        break;
+    case HV_KEY_QUEUE_GEN:
+        hv_world_enqueue(w, HV_TYPE_GEN);
+        break;
+    case HV_KEY_QUEUE_FACT:
+        hv_world_enqueue(w, HV_TYPE_FACTORY);
+        break;
+    case HV_KEY_QUEUE_TURRET:
+        hv_world_enqueue(w, HV_TYPE_TURRET);
+        break;
+    case HV_KEY_QUEUE_VEH:
+        hv_world_enqueue(w, HV_TYPE_MBT);
+        break;
+    case HV_KEY_QUEUE_INF:
+        hv_world_enqueue(w, HV_TYPE_RIFLE);
+        break;
+    case HV_KEY_PLACE:
+        place_near_base(w);
         break;
     default:
         break;

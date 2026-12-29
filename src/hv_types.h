@@ -132,7 +132,14 @@ enum {
     HV_KEY_GO,
     HV_KEY_BASE,
     HV_KEY_ENEMY,
-    HV_KEY_QUIT
+    HV_KEY_QUIT,
+    /* M2 verification hooks. Letters stay off 1/Tab/G/H/E/Q and WASD. */
+    HV_KEY_QUEUE_GEN,
+    HV_KEY_QUEUE_FACT,
+    HV_KEY_QUEUE_TURRET,
+    HV_KEY_QUEUE_VEH,
+    HV_KEY_QUEUE_INF,
+    HV_KEY_PLACE
 };
 
 enum {
